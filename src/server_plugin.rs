@@ -769,7 +769,7 @@ impl ServerSharedState {
                 acc.last_login_unix = now;
                 self.upsert_account(&acc);
             }
-            self.send_title(player, "WELCOME BACK!", "Session restored automatically", 60);
+            self.send_title(player, "WELCOME!", "Session restored automatically", 60);
             self.send_msg(player, "✔ Session restored automatically.", COLOR_GREEN);
             return;
         }
