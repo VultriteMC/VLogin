@@ -157,7 +157,6 @@ unsafe fn read_str<'a>(ptr: *const u8, len: usize) -> &'a str {
 /// Configuration for vLogin Server/Lobby (`plugins/vLogin/config.toml`).
 const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     "WELCOME!",
-    "WELCOME BACK!",
     "Authenticated automatically (Original Account)",
     "Logged in automatically via Premium",
     "✔ Logged in automatically via Original (Premium) account.",
@@ -784,7 +783,7 @@ impl ServerSharedState {
 
         let stay_ticks = (cfg.login_timeout_secs.max(15) * 20) as i32;
         if is_registered {
-            self.send_title(player, "WELCOME BACK!", "Type: /login <password>", stay_ticks);
+            self.send_title(player, "WELCOME!", "Type: /login <password>", stay_ticks);
             self.send_msg(
                 player,
                 "» Please log in using: /login <your password>",
@@ -963,7 +962,7 @@ impl ServerSharedState {
                 acc.last_login_unix = now_unix();
                 self.upsert_account(&acc);
                 self.pending.remove(&uuid);
-                self.send_title(player, "WELCOME BACK!", "Logged in successfully!", 50);
+                self.send_title(player, "WELCOME!", "Logged in successfully!", 50);
                 self.send_msg(player, "✔ Logged in successfully!", COLOR_GREEN);
                 true
             }
