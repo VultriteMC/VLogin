@@ -1,0 +1,28 @@
+[package]
+name = "vlogin"
+version = "1.0.0"
+edition = "2024"
+description = "vLogin — Universal Argon2id + SQLite authentication plugin compatible with BOTH Vultrite Proxy and Vultrite Server in a single binary."
+license = "GPL-3.0"
+
+[lib]
+name = "vlogin"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vultrite-proxy = { git = "https://github.com/ZNRiver/Vultrite-Proxy.git", branch = "main" }
+argon2 = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+dashmap = "6"
+uuid = { version = "1", features = ["v3", "v4", "serde"] }
+tracing = "0.1"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
+codegen-units = 16
+panic = "abort"

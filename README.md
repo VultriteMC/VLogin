@@ -1,0 +1,47 @@
+# vLogin
+
+Universal single-binary authentication plugin for **Vultrite Server** and **Vultrite Proxy**, inspired by **nLogin** and written in Rust with pure C-ABI (`#[repr(C)]`) for crash-free cross-platform loading (`.dll`, `.so`, `.dylib`).
+
+## Features
+
+- **Universal Single Binary**: Drop the exact same `vlogin.dll` / `libvlogin.so` / `libvlogin.dylib` into `Vultrite/plugins/` and/or `Vultrite-Proxy/plugins/`.
+- **nLogin-style Dual Mode**:
+  - **Standalone Mode** (no proxy): stores accounts locally in SQLite WAL (`plugins/data/vLogin/accounts.db`).
+  - **Proxy Mode** (behind Vultrite Proxy): centralizes `accounts.db` on the Proxy via an authenticated local TCP JSON bridge (`127.0.0.1:25578`) and enforces that `vLogin` is also installed on the Proxy.
+- **Argon2id + SQLite WAL**: Memory-hard password hashing with per-user CSPRNG salts and pluggable SQLite database backend.
+- **Original (Premium) & Cracked Support**:
+  - Automatic login for Original Minecraft accounts (Mojang UUID v4).
+  - `/premium <password>` lets cracked players who bought Minecraft with the same nickname migrate safely (verified against the official Mojang API + password check).
+  - Session persistence, anti-hijack, anti-case-spoofing, IP registration limits, brute-force lockout, movement freeze, and chat/command lock until authenticated.
+- **Automatic 59-Language Translation (`i18n`) on Server**:
+  - Pre-generates all 59 Minecraft language files during startup (PaperMC-style) so runtime lookups take **0ms**.
+  - Detects each player's Minecraft client locale automatically and supports translated slash commands.
+- **Admin Commands on Both Server & Proxy Console**:
+  - **Proxy Console**: `vlogin reload`, `vlogin list`, `vlogin info <player>`, `vlogin unregister <player>`, `vlogin changepassword <player> <newpass>`, `unregister <player>`.
+  - **Server (OP Level 4)**: `/vlogin ...` and `/unregister <player>` (registered in Minecraft's Brigadier TAB-complete tree).
+
+## Commands
+
+| Command | Aliases | Permission | Description |
+| --- | --- | --- | --- |
+| `/register <pass> <pass>` | `/reg`, `/registrar` | Everyone | Register a new account |
+| `/login <pass>` | `/l`, `/logar`, `/entrar` | Everyone | Authenticate your session |
+| `/changepassword <old> <new>` | `/changepass`, `/cp`, `/mudarsenha`, `/trocarsenha` | Authenticated | Change your password |
+| `/premium <password>` | `/original` | Authenticated | Migrate a cracked account to Original (verified via Mojang API) |
+| `/unregister <player>` | `/unreg`, `/desregistrar` | Admin (OP 4) | Remove a player's account |
+| `/vlogin <reload\|info\|unregister\|changepassword>` | — | Admin (OP 4) | Admin management commands |
+
+## Building from Source
+
+```bash
+cargo build --release
+```
+
+Output binary:
+- **Windows**: `target/release/vlogin.dll`
+- **Linux**: `target/release/libvlogin.so`
+- **macOS**: `target/release/libvlogin.dylib`
+
+## License
+
+Licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE).
