@@ -1,0 +1,1363 @@
+//! Pure C-ABI Vultrite Server / Lobby entrypoint for universal `vlogin.dll`.
+//!
+//! Uses `SERVER_METADATA` + `server_plugin_init(ServerPluginHostApi)` so there is ZERO
+//! Rust struct layout coupling and ZERO cross-allocator heap corruption on Windows!
+
+use crate::bridge::BridgeClient;
+use crate::common::{
+    ACCOUNTS_SCHEMA_SQL, AccountRecord, hash_password, is_mojang_v4_uuid, now_unix,
+    validate_password, verify_password,
+};
+use crate::i18n::{I18nConfig, TranslationProviderKind, Translator};
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
+use std::ffi::c_void;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::slice;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::thread;
+use std::time::Duration;
+use tracing::{error, info};
+use uuid::Uuid;
+use vultrite_proxy::db::{Database, DatabaseConfig, DatabaseDriver, DbValue};
+
+/// Must match `vultrite_core::plugin::PLUGIN_API_VERSION`.
+pub const VULTRITE_SERVER_API_VERSION: u32 = 10;
+
+#[unsafe(no_mangle)]
+pub static VULTRITE_API_VERSION: u32 = VULTRITE_SERVER_API_VERSION;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NativeServerPluginMetadata {
+    pub name: *const u8,
+    pub name_len: usize,
+    pub version: *const u8,
+    pub version_len: usize,
+    pub authors: *const u8,
+    pub authors_len: usize,
+    pub description: *const u8,
+    pub description_len: usize,
+}
+
+unsafe impl Send for NativeServerPluginMetadata {}
+unsafe impl Sync for NativeServerPluginMetadata {}
+
+const NAME_STR: &str = "vLogin";
+const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
+const AUTHORS_STR: &str = "ZNRiver, Vultrite";
+const DESC_STR: &str = "Universal Argon2id + SQLite authentication plugin (Proxy + Server) with nLogin-style WELCOME! UI.";
+
+#[unsafe(no_mangle)]
+pub static SERVER_METADATA: NativeServerPluginMetadata = NativeServerPluginMetadata {
+    name: NAME_STR.as_ptr(),
+    name_len: NAME_STR.len(),
+    version: VERSION_STR.as_ptr(),
+    version_len: VERSION_STR.len(),
+    authors: AUTHORS_STR.as_ptr(),
+    authors_len: AUTHORS_STR.len(),
+    description: DESC_STR.as_ptr(),
+    description_len: DESC_STR.len(),
+};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ServerPluginCallbacks {
+    pub on_player_join: Option<
+        extern "C" fn(
+            player: *const c_void,
+            name: *const u8,
+            name_len: usize,
+            uuid: *const u8,
+            uuid_len: usize,
+            ip: *const u8,
+            ip_len: usize,
+            vlogin_auth: *const u8,
+            vlogin_auth_len: usize,
+            online_mode: u8,
+            op_level: u8,
+        ),
+    >,
+    pub on_player_leave: Option<extern "C" fn(uuid: *const u8, uuid_len: usize)>,
+    pub on_player_move: Option<extern "C" fn(uuid: *const u8, uuid_len: usize) -> u8>,
+    pub on_player_chat:
+        Option<extern "C" fn(player: *const c_void, uuid: *const u8, uuid_len: usize) -> u8>,
+    pub on_player_command: Option<
+        extern "C" fn(
+            player: *const c_void,
+            name: *const u8,
+            name_len: usize,
+            uuid: *const u8,
+            uuid_len: usize,
+            ip: *const u8,
+            ip_len: usize,
+            op_level: u8,
+            cmd: *const u8,
+            cmd_len: usize,
+        ) -> u8,
+    >,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ServerPluginHostApi {
+    pub ctx: *const c_void,
+    pub get_data_folder: extern "C" fn(ctx: *const c_void, out_buf: *mut u8, out_cap: usize) -> usize,
+    pub send_title: extern "C" fn(
+        player: *const c_void,
+        title: *const u8,
+        title_len: usize,
+        subtitle: *const u8,
+        subtitle_len: usize,
+        stay_ticks: i32,
+    ),
+    pub send_message:
+        extern "C" fn(player: *const c_void, msg: *const u8, msg_len: usize, color: u8),
+    pub kick_player: extern "C" fn(player: *const c_void, msg: *const u8, msg_len: usize),
+    pub kick_player_by_uuid: extern "C" fn(
+        ctx: *const c_void,
+        uuid: *const u8,
+        uuid_len: usize,
+        msg: *const u8,
+        msg_len: usize,
+    ),
+    pub register_callbacks: extern "C" fn(ctx: *const c_void, callbacks: ServerPluginCallbacks),
+    pub get_player_locale:
+        extern "C" fn(player: *const c_void, out_buf: *mut u8, out_cap: usize) -> usize,
+    pub log_message: extern "C" fn(ctx: *const c_void, level: u8, msg: *const u8, msg_len: usize),
+    pub register_command: extern "C" fn(
+        ctx: *const c_void,
+        name: *const u8,
+        name_len: usize,
+        desc: *const u8,
+        desc_len: usize,
+        aliases: *const u8,
+        aliases_len: usize,
+        op_only: u8,
+    ),
+}
+
+unsafe impl Send for ServerPluginHostApi {}
+unsafe impl Sync for ServerPluginHostApi {}
+
+const COLOR_GREEN: u8 = 1;
+const COLOR_RED: u8 = 2;
+const COLOR_YELLOW: u8 = 3;
+const COLOR_AQUA: u8 = 4;
+
+unsafe fn read_str<'a>(ptr: *const u8, len: usize) -> &'a str {
+    if ptr.is_null() || len == 0 {
+        return "";
+    }
+    let bytes = unsafe { slice::from_raw_parts(ptr, len) };
+    std::str::from_utf8(bytes).unwrap_or("")
+}
+
+/// Configuration for vLogin Server/Lobby (`plugins/vLogin/config.toml`).
+const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
+    "WELCOME!",
+    "WELCOME BACK!",
+    "Authenticated automatically (Original Account)",
+    "Logged in automatically via Premium",
+    "✔ Logged in automatically via Original (Premium) account.",
+    "Session restored automatically",
+    "✔ Session restored automatically.",
+    "Type: /login <password>",
+    "» Please log in using: /login <your password>",
+    "Type: /register <pass> <pass>",
+    "» Welcome! Register using: /register <your password> <password confirmation>",
+    "✔ You are already authenticated!",
+    "Usage: /register <your password> <password confirmation>",
+    "✖ Passwords do not match!",
+    "✖ Password too short! Minimum {min} characters.",
+    "✖ Password too long! Maximum {max} characters.",
+    "✖ That password is too weak! Choose a stronger password.",
+    "✖ Account already registered! Use /login <password>.",
+    "✖ Maximum accounts per IP ({max}) reached.",
+    "✖ Internal authentication error.",
+    "Registered successfully!",
+    "✔ Registered and logged in successfully!",
+    "Usage: /login <your password>",
+    "✖ Account not registered! Use: /register <your password> <password confirmation>",
+    "✖ Account has no password set.",
+    "Too many wrong password attempts!",
+    "✖ Wrong password! ({remaining} attempt(s) remaining)",
+    "Logged in successfully!",
+    "✔ Logged in successfully!",
+    "✖ You must log in first.",
+    "Usage: /changepassword <old password> <new password>",
+    "✔ Password changed successfully!",
+    "✖ Current password is incorrect.",
+    "Usage: /unregister <player>",
+    "Your account has been unregistered.",
+    "✖ Wrong password!",
+    "Usage: /premium <your password>",
+    "✔ Your account is already marked as Original (Premium).",
+    "✖ No official Mojang (Original) account exists with this username!",
+    "✖ Could not contact Mojang API right now. Please try again later.",
+    "✔ Premium mode enabled! Reconnect with your Original Minecraft account.",
+    "✔ Premium auto-login ENABLED.",
+    "✔ Premium auto-login DISABLED.",
+    "✖ Operator permission (level 4) required.",
+    "✔ vLogin configuration reloaded.",
+    "✔ Unregistered '{player}'.",
+    "✔ Changed password for '{player}'.",
+    "✖ Account '{player}' not found.",
+    "✖ vLogin must also be installed on the Proxy!",
+    "vLogin [{player}] | Premium: {premium} | Last IP: {last_ip} | Reg IP: {reg_ip}",
+    "Usage: /vlogin <reload|info <player>|unregister <player>|changepassword <player> <newpass>>",
+    "✖ Please authenticate first using /login or /register.",
+    "Authentication timed out! Please reconnect.",
+    "✖ Please register first using /register <your password> <password confirmation>.",
+    "✖ Please log in first using /login <your password>.",
+    "/register",
+    "/login",
+    "/changepassword",
+    "/unregister",
+    "/premium",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerVLoginConfig {
+    pub database: DatabaseConfig,
+    pub i18n: I18nConfig,
+    /// Local TCP address of `vLogin [Proxy Mode]` central DB bridge (used automatically when proxy is enabled in `vultrite.toml`).
+    pub proxy_bridge_addr: String,
+    /// Shared secret matching `bridge_secret` in the Proxy's `plugins/vLogin/config.toml`.
+    pub proxy_bridge_secret: String,
+    pub auto_login_premium: bool,
+    pub session_timeout_secs: u64,
+    pub login_timeout_secs: u64,
+    pub min_password_len: usize,
+    pub max_password_len: usize,
+    pub max_failed_attempts: u32,
+    pub max_accounts_per_ip: usize,
+}
+
+impl Default for ServerVLoginConfig {
+    fn default() -> Self {
+        Self {
+            database: DatabaseConfig {
+                driver: DatabaseDriver::Sqlite,
+                sqlite_path: "accounts.db".to_string(),
+                url: None,
+                max_connections: 8,
+            },
+            i18n: I18nConfig {
+                enabled: true,
+                default_locale: "en_us".to_string(),
+                fallback_locale: "en_us".to_string(),
+                auto_detect_player_locale: true,
+                directory: "lang".to_string(),
+                auto_translate: true,
+                provider: TranslationProviderKind::Google,
+                endpoint: None,
+                api_key: None,
+                timeout_ms: 3000,
+                preload_locales: vec!["all".to_string()],
+                block_on_cache_miss: false,
+                translate_commands: true,
+            },
+            proxy_bridge_addr: "127.0.0.1:25578".to_string(),
+            proxy_bridge_secret: "vlogin-local-bridge-secret".to_string(),
+            auto_login_premium: true,
+            session_timeout_secs: 300,
+            login_timeout_secs: 60,
+            min_password_len: 6,
+            max_password_len: 32,
+            max_failed_attempts: 5,
+            max_accounts_per_ip: 3,
+        }
+    }
+}
+
+enum AccountStore {
+    Local(Database),
+    ProxyBridge(BridgeClient),
+}
+
+impl AccountStore {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Local(db) => db.driver_name(),
+            Self::ProxyBridge(_) => "proxy-bridge",
+        }
+    }
+}
+
+/// Inspects `vultrite.toml` (or `config/features.toml`) to detect whether the server is running behind a proxy.
+fn detect_proxy_enabled() -> bool {
+    let Ok(raw) = fs::read_to_string("vultrite.toml") else {
+        return false;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+        return false;
+    };
+    let Some(proxy) = val.get("networking").and_then(|n| n.get("proxy")) else {
+        return false;
+    };
+    if proxy.get("enabled").and_then(toml::Value::as_bool) == Some(true) {
+        return true;
+    }
+    for sub in ["velocity", "bungeecord", "vultrite_proxy"] {
+        if proxy
+            .get(sub)
+            .and_then(|s| s.get("enabled"))
+            .and_then(toml::Value::as_bool)
+            == Some(true)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Queries the official Mojang API to verify that an Original (Premium) Minecraft account
+/// actually exists for `username` before allowing a cracked account to migrate via `/premium`.
+fn verify_mojang_original_account(username: &str) -> Result<Uuid, &'static str> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(4))
+        .timeout_read(Duration::from_secs(4))
+        .build();
+    let url = format!("https://api.mojang.com/users/profiles/minecraft/{username}");
+    match agent.get(&url).call() {
+        Ok(resp) => {
+            if resp.status() == 204 {
+                return Err("not_found");
+            }
+            let val: serde_json::Value = resp.into_json().map_err(|_| "api_error")?;
+            let id_hex = val.get("id").and_then(|v| v.as_str()).ok_or("not_found")?;
+            Uuid::parse_str(id_hex).map_err(|_| "api_error")
+        }
+        Err(ureq::Error::Status(404 | 204, _)) => Err("not_found"),
+        Err(_) => Err("api_error"),
+    }
+}
+
+struct PendingAuth {
+    registered: bool,
+    failed_attempts: u32,
+}
+
+struct ServerSharedState {
+    host: ServerPluginHostApi,
+    data_dir: PathBuf,
+    config: RwLock<ServerVLoginConfig>,
+    proxy_mode: bool,
+    store: AccountStore,
+    i18n: Translator,
+    pending: DashMap<Uuid, PendingAuth>,
+}
+
+static SERVER_STATE: OnceLock<Arc<ServerSharedState>> = OnceLock::new();
+
+impl ServerSharedState {
+    fn load(host: ServerPluginHostApi, data_dir: &Path) -> Result<Arc<Self>, String> {
+        let _ = fs::create_dir_all(data_dir);
+        let config_path = data_dir.join("config.toml");
+        let config = if config_path.exists() {
+            fs::read_to_string(&config_path)
+                .ok()
+                .and_then(|s| toml::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            let cfg = ServerVLoginConfig::default();
+            if let Ok(s) = toml::to_string_pretty(&cfg) {
+                let _ = fs::write(&config_path, s);
+            }
+            cfg
+        };
+
+        let proxy_mode = detect_proxy_enabled();
+        let store = if proxy_mode {
+            let client = BridgeClient::new(
+                config.proxy_bridge_addr.clone(),
+                config.proxy_bridge_secret.clone(),
+            );
+            if client.ping() {
+                let msg = format!(
+                    "Proxy mode active — using centralized Proxy DB at {}.",
+                    config.proxy_bridge_addr
+                );
+                (host.log_message)(host.ctx, 0, msg.as_ptr(), msg.len());
+            } else {
+                let msg = format!(
+                    "Proxy mode active in vultrite.toml, waiting for vLogin on Proxy ({}). Players require vLogin on the Proxy!",
+                    config.proxy_bridge_addr
+                );
+                (host.log_message)(host.ctx, 1, msg.as_ptr(), msg.len());
+            }
+            AccountStore::ProxyBridge(client)
+        } else {
+            let db = Database::connect(&config.database, data_dir)
+                .map_err(|e| format!("Failed to open vLogin server database: {e}"))?;
+            db.execute_batch(ACCOUNTS_SCHEMA_SQL)
+                .map_err(|e| format!("Failed to initialize vLogin schema: {e}"))?;
+            let db_msg = format!(
+                "Standalone mode active — local DB connected (driver: {}).",
+                db.driver_name()
+            );
+            (host.log_message)(host.ctx, 0, db_msg.as_ptr(), db_msg.len());
+            AccountStore::Local(db)
+        };
+
+        let i18n = Translator::open(&config.i18n, data_dir)
+            .map_err(|e| format!("Failed to open vLogin i18n translator: {e}"))?;
+        if config.i18n.enabled && config.i18n.auto_translate {
+            let prep = "Preparing translations for all Minecraft languages...";
+            (host.log_message)(host.ctx, 0, prep.as_ptr(), prep.len());
+            let t0 = std::time::Instant::now();
+            i18n.warm_up(VLOGIN_PRELOAD_MESSAGES);
+            let done = format!(
+                "Translations ready ({} locale(s) loaded in {}ms).",
+                i18n.available_locales().len(),
+                t0.elapsed().as_millis()
+            );
+            (host.log_message)(host.ctx, 0, done.as_ptr(), done.len());
+        }
+
+        Ok(Arc::new(Self {
+            host,
+            data_dir: data_dir.to_path_buf(),
+            config: RwLock::new(config),
+            proxy_mode,
+            store,
+            i18n,
+            pending: DashMap::new(),
+        }))
+    }
+
+    fn player_locale(&self, player: *const c_void) -> Option<String> {
+        let mut buf = [0u8; 32];
+        let len = (self.host.get_player_locale)(player, buf.as_mut_ptr(), buf.len());
+        if len == 0 {
+            return None;
+        }
+        std::str::from_utf8(&buf[..len])
+            .ok()
+            .map(ToString::to_string)
+    }
+
+    fn send_title(&self, player: *const c_void, title: &str, subtitle: &str, stay: i32) {
+        let locale = self.player_locale(player);
+        let t = self.i18n.tr_text(locale.as_deref(), title);
+        let s = self.i18n.tr_text(locale.as_deref(), subtitle);
+        (self.host.send_title)(player, t.as_ptr(), t.len(), s.as_ptr(), s.len(), stay);
+    }
+
+    fn send_msg(&self, player: *const c_void, msg: &str, color: u8) {
+        let locale = self.player_locale(player);
+        let translated = self.i18n.tr_text(locale.as_deref(), msg);
+        (self.host.send_message)(player, translated.as_ptr(), translated.len(), color);
+    }
+
+    fn send_msg_args(
+        &self,
+        player: *const c_void,
+        template: &str,
+        args: &[(&str, &str)],
+        color: u8,
+    ) {
+        let locale = self.player_locale(player);
+        let translated = self.i18n.tr_text_args(locale.as_deref(), template, args);
+        (self.host.send_message)(player, translated.as_ptr(), translated.len(), color);
+    }
+
+    fn kick(&self, player: *const c_void, msg: &str) {
+        let locale = self.player_locale(player);
+        let translated = self.i18n.tr_text(locale.as_deref(), msg);
+        (self.host.kick_player)(player, translated.as_ptr(), translated.len());
+    }
+
+    fn extract_slash_cmd(text: &str) -> Option<String> {
+        let pos = text.find('/')?;
+        let rest = &text[pos + 1..];
+        let token = rest
+            .split(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '.' || c == ',')
+            .next()?;
+        let cleaned = token.trim().to_lowercase();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        }
+    }
+
+    fn matches_translated_cmd(&self, locale: Option<&str>, cmd_lower: &str, sources: &[&str]) -> bool {
+        for src in sources {
+            let translated = self.i18n.tr_text(locale, src);
+            if let Some(t_cmd) = Self::extract_slash_cmd(&translated)
+                && t_cmd == cmd_lower
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn resolve_command_action(&self, locale: Option<&str>, cmd_lower: &str) -> Option<&'static str> {
+        match cmd_lower {
+            "register" | "reg" | "registrar" | "cadastro" | "cadastrar" => return Some("register"),
+            "login" | "l" | "logar" | "entrar" | "conecte-se" => return Some("login"),
+            "changepassword" | "changepass" | "cp" | "trocarsenha" | "mudarsenha"
+            | "alterarsenha" => return Some("changepassword"),
+            "unregister" | "unreg" | "desregistrar" | "cancelarregistro" => {
+                return Some("unregister");
+            }
+            "premium" | "original" => return Some("premium"),
+            "vlogin" => return Some("vlogin"),
+            _ => {}
+        }
+
+        if self.matches_translated_cmd(
+            locale,
+            cmd_lower,
+            &[
+                "/register",
+                "Type: /register <your password> <password confirmation>",
+                "Usage: /register <your password> <password confirmation>",
+            ],
+        ) {
+            return Some("register");
+        }
+        if self.matches_translated_cmd(
+            locale,
+            cmd_lower,
+            &[
+                "/login",
+                "Type: /login <your password>",
+                "Usage: /login <your password>",
+            ],
+        ) {
+            return Some("login");
+        }
+        if self.matches_translated_cmd(
+            locale,
+            cmd_lower,
+            &[
+                "/changepassword",
+                "Usage: /changepassword <old password> <new password>",
+            ],
+        ) {
+            return Some("changepassword");
+        }
+        if self.matches_translated_cmd(
+            locale,
+            cmd_lower,
+            &["/unregister", "Usage: /unregister <your password>"],
+        ) {
+            return Some("unregister");
+        }
+        if self.matches_translated_cmd(locale, cmd_lower, &["/premium"]) {
+            return Some("premium");
+        }
+        None
+    }
+
+    fn validate_password_localized(
+        &self,
+        player: *const c_void,
+        username: &str,
+        password: &str,
+        min_len: usize,
+        max_len: usize,
+    ) -> bool {
+        if password.len() < min_len {
+            self.send_msg_args(
+                player,
+                "✖ Password too short! Minimum {min} characters.",
+                &[("min", &min_len.to_string())],
+                COLOR_RED,
+            );
+            return false;
+        }
+        if password.len() > max_len {
+            self.send_msg_args(
+                player,
+                "✖ Password too long! Maximum {max} characters.",
+                &[("max", &max_len.to_string())],
+                COLOR_RED,
+            );
+            return false;
+        }
+        if validate_password(username, password, min_len, max_len).is_err() {
+            self.send_msg(
+                player,
+                "✖ That password is too weak! Choose a stronger password.",
+                COLOR_RED,
+            );
+            return false;
+        }
+        true
+    }
+
+    fn cfg(&self) -> ServerVLoginConfig {
+        self.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn reload(&self) {
+        let config_path = self.data_dir.join("config.toml");
+        if let Ok(s) = fs::read_to_string(&config_path)
+            && let Ok(cfg) = toml::from_str::<ServerVLoginConfig>(&s)
+        {
+            *self
+                .config
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg;
+        }
+    }
+
+    fn get_account(&self, username_lower: &str) -> Option<AccountRecord> {
+        match &self.store {
+            AccountStore::ProxyBridge(client) => client.get_account(username_lower),
+            AccountStore::Local(db) => {
+                let row = db
+                    .query_one(
+                        "SELECT username, uuid, premium, password_hash, registered_ip, last_ip, last_login_unix
+                         FROM accounts WHERE username_lower = ?1",
+                        &[DbValue::from(username_lower)],
+                    )
+                    .ok()??;
+                let uuid = Uuid::parse_str(row.get_text("uuid")?).ok()?;
+                Some(AccountRecord {
+                    username: row.get_text("username")?.to_string(),
+                    uuid,
+                    premium: row.get_bool("premium").unwrap_or(false),
+                    password_hash: row.get_opt_text("password_hash"),
+                    registered_ip: row.get_text("registered_ip")?.to_string(),
+                    last_ip: row.get_text("last_ip")?.to_string(),
+                    last_login_unix: row.get_i64("last_login_unix").unwrap_or(0).max(0) as u64,
+                })
+            }
+        }
+    }
+
+    fn upsert_account(&self, acc: &AccountRecord) {
+        match &self.store {
+            AccountStore::ProxyBridge(client) => {
+                if !client.upsert_account(acc) {
+                    error!("vLogin Proxy bridge upsert failed for {}", acc.username);
+                }
+            }
+            AccountStore::Local(db) => {
+                let lower = acc.username.to_ascii_lowercase();
+                if let Err(err) = db.execute(
+                    "INSERT INTO accounts (username_lower, username, uuid, premium, password_hash, registered_ip, last_ip, last_login_unix)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(username_lower) DO UPDATE SET
+                       username = excluded.username,
+                       uuid = excluded.uuid,
+                       premium = excluded.premium,
+                       password_hash = excluded.password_hash,
+                       last_ip = excluded.last_ip,
+                       last_login_unix = excluded.last_login_unix",
+                    &[
+                        DbValue::from(lower),
+                        DbValue::from(acc.username.as_str()),
+                        DbValue::from(acc.uuid.to_string()),
+                        DbValue::from(acc.premium),
+                        DbValue::from(acc.password_hash.clone()),
+                        DbValue::from(acc.registered_ip.as_str()),
+                        DbValue::from(acc.last_ip.as_str()),
+                        DbValue::from(acc.last_login_unix),
+                    ],
+                ) {
+                    error!("vLogin Server DB write failed: {err}");
+                }
+            }
+        }
+    }
+
+    fn delete_account(&self, username_lower: &str) -> bool {
+        match &self.store {
+            AccountStore::ProxyBridge(client) => client.delete_account(username_lower),
+            AccountStore::Local(db) => db
+                .execute(
+                    "DELETE FROM accounts WHERE username_lower = ?1",
+                    &[DbValue::from(username_lower)],
+                )
+                .map_or(false, |n| n > 0),
+        }
+    }
+
+    fn count_offline_for_ip(&self, ip: &str) -> usize {
+        match &self.store {
+            AccountStore::ProxyBridge(client) => client.count_offline_for_ip(ip),
+            AccountStore::Local(db) => db
+                .query_one(
+                    "SELECT COUNT(*) AS cnt FROM accounts WHERE premium = 0 AND registered_ip = ?1",
+                    &[DbValue::from(ip)],
+                )
+                .ok()
+                .flatten()
+                .and_then(|r| r.get_i64("cnt"))
+                .unwrap_or(0)
+                .max(0) as usize,
+        }
+    }
+
+    fn handle_join(
+        self: &Arc<Self>,
+        player: *const c_void,
+        name: &str,
+        uuid: Uuid,
+        ip_str: &str,
+        proxy_auth: &str,
+        online_mode: bool,
+    ) {
+        // nLogin rule: when running behind a Proxy, vLogin MUST also be installed on the Proxy!
+        if self.proxy_mode && proxy_auth.is_empty() {
+            self.kick(player, "✖ vLogin must also be installed on the Proxy!");
+            return;
+        }
+
+        let cfg = self.cfg();
+        let lower = name.to_ascii_lowercase();
+        let now = now_unix();
+
+        let is_premium = cfg.auto_login_premium
+            && (proxy_auth == "premium"
+                || (proxy_auth.is_empty() && (online_mode || is_mojang_v4_uuid(uuid))));
+
+        if is_premium {
+            let mut acc = self.get_account(&lower).unwrap_or_else(|| AccountRecord {
+                username: name.to_string(),
+                uuid,
+                premium: true,
+                password_hash: None,
+                registered_ip: ip_str.to_string(),
+                last_ip: ip_str.to_string(),
+                last_login_unix: now,
+            });
+            acc.premium = true;
+            acc.last_ip = ip_str.to_string();
+            acc.last_login_unix = now;
+            self.upsert_account(&acc);
+
+            self.send_title(
+                player,
+                "WELCOME!",
+                "Authenticated automatically (Original Account)",
+                60,
+            );
+            self.send_msg(
+                player,
+                "✔ Logged in automatically via Original (Premium) account.",
+                COLOR_GREEN,
+            );
+            return;
+        }
+
+        let existing = self.get_account(&lower);
+        let is_registered = existing
+            .as_ref()
+            .is_some_and(|a| a.password_hash.is_some());
+        let session_valid = proxy_auth == "session"
+            || existing.as_ref().is_some_and(|a| {
+                a.password_hash.is_some()
+                    && a.last_ip == ip_str
+                    && now.saturating_sub(a.last_login_unix) <= cfg.session_timeout_secs
+            });
+
+        if session_valid {
+            if let Some(mut acc) = existing {
+                acc.last_login_unix = now;
+                self.upsert_account(&acc);
+            }
+            self.send_title(player, "WELCOME BACK!", "Session restored automatically", 60);
+            self.send_msg(player, "✔ Session restored automatically.", COLOR_GREEN);
+            return;
+        }
+
+        self.pending.insert(
+            uuid,
+            PendingAuth {
+                registered: is_registered,
+                failed_attempts: 0,
+            },
+        );
+
+        let stay_ticks = (cfg.login_timeout_secs.max(15) * 20) as i32;
+        if is_registered {
+            self.send_title(player, "WELCOME BACK!", "Type: /login <password>", stay_ticks);
+            self.send_msg(
+                player,
+                "» Please log in using: /login <your password>",
+                COLOR_YELLOW,
+            );
+        } else {
+            self.send_title(
+                player,
+                "WELCOME!",
+                "Type: /register <pass> <pass>",
+                stay_ticks,
+            );
+            self.send_msg(
+                player,
+                "» Welcome! Register using: /register <your password> <password confirmation>",
+                COLOR_GREEN,
+            );
+        }
+
+        let state = Arc::clone(self);
+        let timeout_secs = cfg.login_timeout_secs.max(15);
+        let player_locale = self.player_locale(player);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(timeout_secs));
+            if state.pending.remove(&uuid).is_some() {
+                let uuid_s = uuid.to_string();
+                let msg = state.i18n.tr_text(
+                    player_locale.as_deref(),
+                    "Authentication timed out! Please reconnect.",
+                );
+                (state.host.kick_player_by_uuid)(
+                    state.host.ctx,
+                    uuid_s.as_ptr(),
+                    uuid_s.len(),
+                    msg.as_ptr(),
+                    msg.len(),
+                );
+            }
+        });
+    }
+
+    fn handle_command(
+        &self,
+        player: *const c_void,
+        name: &str,
+        uuid: Uuid,
+        ip_str: &str,
+        op_level: u8,
+        raw: &str,
+    ) -> bool {
+        let cfg = self.cfg();
+        let trimmed = raw.trim().trim_start_matches('/');
+        let mut parts = trimmed.split_whitespace();
+        let Some(cmd) = parts.next() else {
+            return self.pending.contains_key(&uuid);
+        };
+        let cmd_lower = cmd.to_lowercase();
+        let args: Vec<&str> = parts.collect();
+        let lower = name.to_ascii_lowercase();
+        let locale = self.player_locale(player);
+        let action = self.resolve_command_action(locale.as_deref(), &cmd_lower);
+
+        match action {
+            Some("register") => {
+                if !self.pending.contains_key(&uuid) {
+                    self.send_msg(player, "✔ You are already authenticated!", COLOR_YELLOW);
+                    return true;
+                }
+                if args.len() != 2 {
+                    self.send_msg(
+                        player,
+                        "Usage: /register <your password> <password confirmation>",
+                        COLOR_RED,
+                    );
+                    return true;
+                }
+                if args[0] != args[1] {
+                    self.send_msg(player, "✖ Passwords do not match!", COLOR_RED);
+                    return true;
+                }
+                if !self.validate_password_localized(
+                    player,
+                    name,
+                    args[0],
+                    cfg.min_password_len,
+                    cfg.max_password_len,
+                ) {
+                    return true;
+                }
+                if self
+                    .get_account(&lower)
+                    .is_some_and(|a| a.password_hash.is_some())
+                {
+                    self.send_msg(
+                        player,
+                        "✖ Account already registered! Use /login <password>.",
+                        COLOR_RED,
+                    );
+                    return true;
+                }
+                if cfg.max_accounts_per_ip > 0
+                    && self.count_offline_for_ip(ip_str) >= cfg.max_accounts_per_ip
+                {
+                    self.send_msg_args(
+                        player,
+                        "✖ Maximum accounts per IP ({max}) reached.",
+                        &[("max", &cfg.max_accounts_per_ip.to_string())],
+                        COLOR_RED,
+                    );
+                    return true;
+                }
+                let Ok(hash) = hash_password(args[0]) else {
+                    self.send_msg(player, "✖ Internal authentication error.", COLOR_RED);
+                    return true;
+                };
+                self.upsert_account(&AccountRecord {
+                    username: name.to_string(),
+                    uuid,
+                    premium: false,
+                    password_hash: Some(hash),
+                    registered_ip: ip_str.to_string(),
+                    last_ip: ip_str.to_string(),
+                    last_login_unix: now_unix(),
+                });
+                self.pending.remove(&uuid);
+                self.send_title(player, "WELCOME!", "Registered successfully!", 50);
+                self.send_msg(player, "✔ Registered and logged in successfully!", COLOR_GREEN);
+                true
+            }
+            Some("login") => {
+                if !self.pending.contains_key(&uuid) {
+                    self.send_msg(player, "✔ You are already authenticated!", COLOR_YELLOW);
+                    return true;
+                }
+                if args.len() != 1 {
+                    self.send_msg(player, "Usage: /login <your password>", COLOR_RED);
+                    return true;
+                }
+                let Some(mut acc) = self.get_account(&lower) else {
+                    self.send_msg(
+                        player,
+                        "✖ Account not registered! Use: /register <your password> <password confirmation>",
+                        COLOR_RED,
+                    );
+                    return true;
+                };
+                let Some(ref hash) = acc.password_hash else {
+                    self.send_msg(player, "✖ Account has no password set.", COLOR_RED);
+                    return true;
+                };
+                if !verify_password(args[0], hash) {
+                    let mut kick_now = false;
+                    let mut remaining = 0;
+                    if let Some(mut entry) = self.pending.get_mut(&uuid) {
+                        entry.failed_attempts += 1;
+                        if entry.failed_attempts >= cfg.max_failed_attempts {
+                            kick_now = true;
+                        } else {
+                            remaining = cfg.max_failed_attempts - entry.failed_attempts;
+                        }
+                    }
+                    if kick_now {
+                        self.pending.remove(&uuid);
+                        self.kick(player, "Too many wrong password attempts!");
+                    } else {
+                        self.send_msg_args(
+                            player,
+                            "✖ Wrong password! ({remaining} attempt(s) remaining)",
+                            &[("remaining", &remaining.to_string())],
+                            COLOR_RED,
+                        );
+                    }
+                    return true;
+                }
+                acc.last_ip = ip_str.to_string();
+                acc.last_login_unix = now_unix();
+                self.upsert_account(&acc);
+                self.pending.remove(&uuid);
+                self.send_title(player, "WELCOME BACK!", "Logged in successfully!", 50);
+                self.send_msg(player, "✔ Logged in successfully!", COLOR_GREEN);
+                true
+            }
+            Some("changepassword") => {
+                if self.pending.contains_key(&uuid) {
+                    self.send_msg(player, "✖ You must log in first.", COLOR_RED);
+                    return true;
+                }
+                if args.len() != 2 {
+                    self.send_msg(
+                        player,
+                        "Usage: /changepassword <old password> <new password>",
+                        COLOR_RED,
+                    );
+                    return true;
+                }
+                if !self.validate_password_localized(
+                    player,
+                    name,
+                    args[1],
+                    cfg.min_password_len,
+                    cfg.max_password_len,
+                ) {
+                    return true;
+                }
+                if let Some(mut acc) = self.get_account(&lower)
+                    && let Some(ref cur) = acc.password_hash
+                    && verify_password(args[0], cur)
+                    && let Ok(new_hash) = hash_password(args[1])
+                {
+                    acc.password_hash = Some(new_hash);
+                    self.upsert_account(&acc);
+                    self.send_msg(player, "✔ Password changed successfully!", COLOR_GREEN);
+                } else {
+                    self.send_msg(player, "✖ Current password is incorrect.", COLOR_RED);
+                }
+                true
+            }
+            Some("unregister") => {
+                if self.pending.contains_key(&uuid) {
+                    self.send_msg(player, "✖ You must log in first.", COLOR_RED);
+                    return true;
+                }
+                if op_level < 4 {
+                    self.send_msg(player, "✖ Operator permission (level 4) required.", COLOR_RED);
+                    return true;
+                }
+                if args.len() != 1 {
+                    self.send_msg(player, "Usage: /unregister <player>", COLOR_RED);
+                    return true;
+                }
+                if self.delete_account(&args[0].to_ascii_lowercase()) {
+                    self.send_msg_args(
+                        player,
+                        "✔ Unregistered '{player}'.",
+                        &[("player", args[0])],
+                        COLOR_GREEN,
+                    );
+                } else {
+                    self.send_msg_args(
+                        player,
+                        "✖ Account '{player}' not found.",
+                        &[("player", args[0])],
+                        COLOR_RED,
+                    );
+                }
+                true
+            }
+            Some("premium") => {
+                if self.pending.contains_key(&uuid) {
+                    self.send_msg(player, "✖ You must log in first.", COLOR_RED);
+                    return true;
+                }
+                let Some(mut acc) = self.get_account(&lower) else {
+                    self.send_msg(player, "✖ You must log in first.", COLOR_RED);
+                    return true;
+                };
+                if acc.premium {
+                    self.send_msg(
+                        player,
+                        "✔ Your account is already marked as Original (Premium).",
+                        COLOR_YELLOW,
+                    );
+                    return true;
+                }
+                if args.len() != 1 {
+                    self.send_msg(player, "Usage: /premium <your password>", COLOR_YELLOW);
+                    return true;
+                }
+                let Some(ref cur_hash) = acc.password_hash else {
+                    self.send_msg(player, "✖ Account has no password set.", COLOR_RED);
+                    return true;
+                };
+                if !verify_password(args[0], cur_hash) {
+                    self.send_msg(player, "✖ Wrong password!", COLOR_RED);
+                    return true;
+                }
+                match verify_mojang_original_account(name) {
+                    Ok(mojang_uuid) => {
+                        acc.premium = true;
+                        acc.uuid = mojang_uuid;
+                        self.upsert_account(&acc);
+                        self.send_msg(
+                            player,
+                            "✔ Premium mode enabled! Reconnect with your Original Minecraft account.",
+                            COLOR_GREEN,
+                        );
+                    }
+                    Err("not_found") => {
+                        self.send_msg(
+                            player,
+                            "✖ No official Mojang (Original) account exists with this username!",
+                            COLOR_RED,
+                        );
+                    }
+                    Err(_) => {
+                        self.send_msg(
+                            player,
+                            "✖ Could not contact Mojang API right now. Please try again later.",
+                            COLOR_RED,
+                        );
+                    }
+                }
+                true
+            }
+            Some("vlogin") => {
+                if self.pending.contains_key(&uuid) {
+                    self.send_msg(player, "✖ You must log in first.", COLOR_RED);
+                    return true;
+                }
+                if op_level < 4 {
+                    self.send_msg(player, "✖ Operator permission (level 4) required.", COLOR_RED);
+                    return true;
+                }
+                match args.first().copied() {
+                    Some("reload") => {
+                        self.reload();
+                        self.send_msg(player, "✔ vLogin configuration reloaded.", COLOR_GREEN);
+                    }
+                    Some("unregister") if args.len() >= 2 => {
+                        if self.delete_account(&args[1].to_ascii_lowercase()) {
+                            self.send_msg_args(
+                                player,
+                                "✔ Unregistered '{player}'.",
+                                &[("player", args[1])],
+                                COLOR_GREEN,
+                            );
+                        } else {
+                            self.send_msg_args(
+                                player,
+                                "✖ Account '{player}' not found.",
+                                &[("player", args[1])],
+                                COLOR_RED,
+                            );
+                        }
+                    }
+                    Some("info") if args.len() >= 2 => {
+                        if let Some(acc) = self.get_account(&args[1].to_ascii_lowercase()) {
+                            self.send_msg_args(
+                                player,
+                                "vLogin [{player}] | Premium: {premium} | Last IP: {last_ip} | Reg IP: {reg_ip}",
+                                &[
+                                    ("player", &acc.username),
+                                    ("premium", &acc.premium.to_string()),
+                                    ("last_ip", &acc.last_ip),
+                                    ("reg_ip", &acc.registered_ip),
+                                ],
+                                COLOR_AQUA,
+                            );
+                        } else {
+                            self.send_msg_args(
+                                player,
+                                "✖ Account '{player}' not found.",
+                                &[("player", args[1])],
+                                COLOR_RED,
+                            );
+                        }
+                    }
+                    Some("changepassword") if args.len() >= 3 => {
+                        let target_lower = args[1].to_ascii_lowercase();
+                        if let Some(mut acc) = self.get_account(&target_lower) {
+                            if let Ok(new_hash) = hash_password(args[2]) {
+                                acc.password_hash = Some(new_hash);
+                                self.upsert_account(&acc);
+                                self.send_msg_args(
+                                    player,
+                                    "✔ Changed password for '{player}'.",
+                                    &[("player", &acc.username)],
+                                    COLOR_GREEN,
+                                );
+                            } else {
+                                self.send_msg(
+                                    player,
+                                    "✖ Internal authentication error.",
+                                    COLOR_RED,
+                                );
+                            }
+                        } else {
+                            self.send_msg_args(
+                                player,
+                                "✖ Account '{player}' not found.",
+                                &[("player", args[1])],
+                                COLOR_RED,
+                            );
+                        }
+                    }
+                    _ => {
+                        self.send_msg(
+                            player,
+                            "Usage: /vlogin <reload|info <player>|unregister <player>|changepassword <player> <newpass>>",
+                            COLOR_YELLOW,
+                        );
+                    }
+                }
+                true
+            }
+            _ => {
+                if self.pending.contains_key(&uuid) {
+                    let msg = if self.pending.get(&uuid).is_some_and(|p| p.registered) {
+                        "✖ Please log in first: /login <your password>"
+                    } else {
+                        "✖ Please register first: /register <your password> <password confirmation>"
+                    };
+                    self.send_msg(player, msg, COLOR_RED);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+extern "C" fn cb_join(
+    player: *const c_void,
+    name: *const u8,
+    name_len: usize,
+    uuid: *const u8,
+    uuid_len: usize,
+    ip: *const u8,
+    ip_len: usize,
+    vlogin_auth: *const u8,
+    vlogin_auth_len: usize,
+    online_mode: u8,
+    _op_level: u8,
+) {
+    let Some(state) = SERVER_STATE.get() else {
+        return;
+    };
+    let name_s = unsafe { read_str(name, name_len) };
+    let uuid_s = unsafe { read_str(uuid, uuid_len) };
+    let ip_s = unsafe { read_str(ip, ip_len) };
+    let auth_s = unsafe { read_str(vlogin_auth, vlogin_auth_len) };
+    if let Ok(parsed_uuid) = Uuid::parse_str(uuid_s) {
+        state.handle_join(player, name_s, parsed_uuid, ip_s, auth_s, online_mode != 0);
+    }
+}
+
+extern "C" fn cb_leave(uuid: *const u8, uuid_len: usize) {
+    let Some(state) = SERVER_STATE.get() else {
+        return;
+    };
+    let uuid_s = unsafe { read_str(uuid, uuid_len) };
+    if let Ok(parsed_uuid) = Uuid::parse_str(uuid_s) {
+        state.pending.remove(&parsed_uuid);
+    }
+}
+
+extern "C" fn cb_move(uuid: *const u8, uuid_len: usize) -> u8 {
+    let Some(state) = SERVER_STATE.get() else {
+        return 0;
+    };
+    let uuid_s = unsafe { read_str(uuid, uuid_len) };
+    let Ok(parsed_uuid) = Uuid::parse_str(uuid_s) else {
+        return 0;
+    };
+    u8::from(state.pending.contains_key(&parsed_uuid))
+}
+
+extern "C" fn cb_chat(player: *const c_void, uuid: *const u8, uuid_len: usize) -> u8 {
+    let Some(state) = SERVER_STATE.get() else {
+        return 0;
+    };
+    let uuid_s = unsafe { read_str(uuid, uuid_len) };
+    let Ok(parsed_uuid) = Uuid::parse_str(uuid_s) else {
+        return 0;
+    };
+    if state.pending.contains_key(&parsed_uuid) {
+        state.send_msg(
+            player,
+            "✖ Please authenticate first using /login or /register.",
+            COLOR_RED,
+        );
+        1
+    } else {
+        0
+    }
+}
+
+extern "C" fn cb_command(
+    player: *const c_void,
+    name: *const u8,
+    name_len: usize,
+    uuid: *const u8,
+    uuid_len: usize,
+    ip: *const u8,
+    ip_len: usize,
+    op_level: u8,
+    cmd: *const u8,
+    cmd_len: usize,
+) -> u8 {
+    let Some(state) = SERVER_STATE.get() else {
+        return 0;
+    };
+    let name_s = unsafe { read_str(name, name_len) };
+    let uuid_s = unsafe { read_str(uuid, uuid_len) };
+    let ip_s = unsafe { read_str(ip, ip_len) };
+    let cmd_s = unsafe { read_str(cmd, cmd_len) };
+    let Ok(parsed_uuid) = Uuid::parse_str(uuid_s) else {
+        return 0;
+    };
+    u8::from(state.handle_command(player, name_s, parsed_uuid, ip_s, op_level, cmd_s))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn server_plugin_init(host: ServerPluginHostApi) -> i32 {
+    let mut buf = [0u8; 4096];
+    let len = (host.get_data_folder)(host.ctx, buf.as_mut_ptr(), buf.len());
+    let folder_str = std::str::from_utf8(&buf[..len]).unwrap_or("plugins/vLogin");
+    let data_dir = PathBuf::from(folder_str);
+
+    let state = match ServerSharedState::load(host, &data_dir) {
+        Ok(s) => s,
+        Err(err) => {
+            let msg = format!("Failed to initialize: {err}");
+            (host.log_message)(host.ctx, 2, msg.as_ptr(), msg.len());
+            error!("vLogin [Server Mode] failed to initialize: {err}");
+            return 1;
+        }
+    };
+    let driver = state.store.label();
+    let mode_label = if state.proxy_mode { "proxy-bridge" } else { "standalone" };
+    let _ = SERVER_STATE.set(state);
+
+    let register_cmd = |name: &str, desc: &str, aliases: &str, op_only: u8| {
+        (host.register_command)(
+            host.ctx,
+            name.as_ptr(),
+            name.len(),
+            desc.as_ptr(),
+            desc.len(),
+            aliases.as_ptr(),
+            aliases.len(),
+            op_only,
+        );
+    };
+    register_cmd("register", "Register your account", "reg,registrar", 0);
+    register_cmd("login", "Log in to your account", "l,logar,entrar", 0);
+    register_cmd(
+        "changepassword",
+        "Change your password",
+        "changepass,cp,mudarsenha,trocarsenha",
+        0,
+    );
+    register_cmd(
+        "unregister",
+        "Unregister a player account (Admin)",
+        "unreg,desregistrar",
+        1,
+    );
+    register_cmd("premium", "Toggle premium auto-login", "original", 0);
+    register_cmd("vlogin", "vLogin administration commands", "", 1);
+
+    (host.register_callbacks)(
+        host.ctx,
+        ServerPluginCallbacks {
+            on_player_join: Some(cb_join),
+            on_player_leave: Some(cb_leave),
+            on_player_move: Some(cb_move),
+            on_player_chat: Some(cb_chat),
+            on_player_command: Some(cb_command),
+        },
+    );
+
+    let ready = format!("Server mode ready ({mode_label}, store: {driver}, Argon2id + Auto-i18n).");
+    (host.log_message)(host.ctx, 0, ready.as_ptr(), ready.len());
+    info!(
+        db_driver = driver,
+        "vLogin [Server Mode] loaded via C-ABI (SQLite + Argon2id + WELCOME! UI)"
+    );
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn server_plugin_unload() {
+    info!("vLogin [Server Mode] unloaded cleanly.");
+}
