@@ -164,6 +164,7 @@ const CHOOSE_ACCOUNT_PROMPT: &str = "Yes: {original} | No: {cracked}";
 const AUTH_COUNTDOWN: &str = "You have {seconds} seconds to authenticate.";
 const AUTH_COUNTDOWN_LAST_SECOND: &str = "You have 1 second to authenticate.";
 const REGISTER_PROMPT: &str = "Please register using";
+const REGISTER_TITLE_PROMPT: &str = "Register using";
 const ORIGINAL_UNAVAILABLE: &str =
     "✖ Original login requires a server that verifies your account.";
 const ORIGINAL_REGISTERED: &str = "» This account is already registered as Original on this server.";
@@ -186,7 +187,9 @@ const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     AUTH_COUNTDOWN,
     AUTH_COUNTDOWN_LAST_SECOND,
     REGISTER_PROMPT,
+    REGISTER_TITLE_PROMPT,
     "password",
+    "repeat password",
     ORIGINAL_UNAVAILABLE,
     ORIGINAL_REGISTERED,
     ORIGINAL_AUTO_LOGIN,
@@ -392,6 +395,9 @@ struct ServerSharedState {
 static SERVER_STATE: OnceLock<Arc<ServerSharedState>> = OnceLock::new();
 type SendJavaChatComponentFn = extern "C" fn(*const c_void, *const u8, usize) -> u8;
 static SEND_JAVA_CHAT_COMPONENT: OnceLock<SendJavaChatComponentFn> = OnceLock::new();
+type SendTitleComponentsFn =
+    extern "C" fn(*const c_void, *const u8, usize, *const u8, usize, i32) -> u8;
+static SEND_TITLE_COMPONENTS: OnceLock<SendTitleComponentsFn> = OnceLock::new();
 type SendActionBarFn =
     extern "C" fn(*const c_void, usize, *const u8, usize, *const u8, usize, u8);
 static SEND_ACTION_BAR: OnceLock<SendActionBarFn> = OnceLock::new();
@@ -867,6 +873,49 @@ impl ServerSharedState {
         (self.host.send_message)(player, message.as_ptr(), message.len(), COLOR_WHITE);
     }
 
+    fn send_registration_title(&self, player: *const c_void) {
+        let locale = self.player_locale(player);
+        let locale = locale.as_deref();
+        let welcome = self.i18n.tr_text(locale, WELCOME_TITLE);
+        let prompt = self.i18n.tr_text(locale, REGISTER_TITLE_PROMPT);
+        let password = self.i18n.tr_text(locale, "password");
+        let repeat_password = self.i18n.tr_text(locale, "repeat password");
+        let command = format!("/register <{password}> <{repeat_password}>");
+        let stay_ticks = 80;
+        if let Some(send) = SEND_TITLE_COMPONENTS.get() {
+            let title = serde_json::json!({
+                "text": welcome, "color": "green", "bold": true
+            })
+            .to_string();
+            let subtitle = serde_json::json!({
+                "text": format!("{prompt} "),
+                "color": "green",
+                "extra": [{"text": command, "color": "gold"}]
+            })
+            .to_string();
+            if send(
+                player,
+                title.as_ptr(),
+                title.len(),
+                subtitle.as_ptr(),
+                subtitle.len(),
+                stay_ticks,
+            ) != 0
+            {
+                return;
+            }
+        }
+        let subtitle = format!("{prompt} {command}");
+        (self.host.send_title)(
+            player,
+            welcome.as_ptr(),
+            welcome.len(),
+            subtitle.as_ptr(),
+            subtitle.len(),
+            stay_ticks,
+        );
+    }
+
     fn register_account(&self, player: *const c_void, account: &AccountRecord) {
         let result = match &self.store {
             AccountStore::Local(db) => create_account(db, account).map_err(|err| err.to_string()),
@@ -1107,6 +1156,7 @@ impl ServerSharedState {
                 {
                     auth.step = AuthStep::RegisterCracked;
                     drop(auth);
+                    self.send_registration_title(player);
                     self.send_auth_prompt(player, AuthStep::RegisterCracked);
                 } else {
                     self.send_msg(player, "✖ Only new accounts can choose an account type.", COLOR_RED);
@@ -1529,6 +1579,11 @@ extern "C" fn cb_command(
 #[unsafe(no_mangle)]
 pub extern "C" fn server_plugin_init_chat_api_v1(send_component: SendJavaChatComponentFn) {
     let _ = SEND_JAVA_CHAT_COMPONENT.set(send_component);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn server_plugin_init_title_api_v1(send_title: SendTitleComponentsFn) {
+    let _ = SEND_TITLE_COMPONENTS.set(send_title);
 }
 
 #[unsafe(no_mangle)]
