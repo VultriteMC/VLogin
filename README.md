@@ -23,6 +23,7 @@ Universal single-binary authentication plugin for **Vultrite Server** and **Vult
 - **Admin Commands on Both Server & Proxy Console**:
   - **Proxy Console**: `vlogin reload`, `vlogin list`, `vlogin info <player>`, `vlogin unregister <player>`, `vlogin changepassword <player> <newpass>`, `unregister <player>`.
   - **Server (OP Level 4)**: `/vlogin ...` and `/unregister <player>` (registered in Minecraft's Brigadier TAB-complete tree).
+  - **Server Console**: `unregister <player>` (alias `unreg`) removes the account from the server's configured store on Vultrite builds with the native console extension. The console reports whether it deleted the account, found no account, or encountered an error.
 
 ## Commands
 

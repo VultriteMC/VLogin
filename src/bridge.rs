@@ -214,13 +214,14 @@ impl BridgeClient {
         )
     }
 
-    pub fn delete_account(&self, username_lower: &str) -> bool {
-        matches!(
-            self.call(BridgeOp::DeleteAccount {
-                username_lower: username_lower.to_string()
-            }),
-            Ok(BridgeResponse::Deleted { deleted: true })
-        )
+    pub fn delete_account(&self, username_lower: &str) -> Result<bool, String> {
+        match self.call(BridgeOp::DeleteAccount {
+            username_lower: username_lower.to_string(),
+        })? {
+            BridgeResponse::Deleted { deleted } => Ok(deleted),
+            BridgeResponse::Error { message } => Err(message),
+            _ => Err("Unexpected response from vLogin Proxy bridge".to_string()),
+        }
     }
 
     pub fn count_offline_for_ip(&self, ip: &str) -> usize {

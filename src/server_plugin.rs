@@ -222,6 +222,7 @@ const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     "✖ Operator permission (level 4) required.",
     "✔ vLogin configuration reloaded.",
     "✔ Unregistered '{player}'.",
+    "✖ Could not unregister '{player}'. See the server console for details.",
     "✔ Changed password for '{player}'.",
     "✖ Account '{player}' not found.",
     "✖ The vLogin account service is unavailable.",
@@ -376,6 +377,19 @@ struct ServerSharedState {
 static SERVER_STATE: OnceLock<Arc<ServerSharedState>> = OnceLock::new();
 type SendJavaChatComponentFn = extern "C" fn(*const c_void, *const u8, usize) -> u8;
 static SEND_JAVA_CHAT_COMPONENT: OnceLock<SendJavaChatComponentFn> = OnceLock::new();
+type ConsoleCommandFn = extern "C" fn(*const u8, usize) -> u8;
+type RegisterConsoleCommandFn = extern "C" fn(
+    *const c_void,
+    *const u8,
+    usize,
+    *const u8,
+    usize,
+    *const u8,
+    usize,
+    u8,
+    ConsoleCommandFn,
+);
+static REGISTER_CONSOLE_COMMAND: OnceLock<RegisterConsoleCommandFn> = OnceLock::new();
 
 impl ServerSharedState {
     fn load(host: ServerPluginHostApi, data_dir: &Path) -> Result<Arc<Self>, String> {
@@ -718,7 +732,7 @@ impl ServerSharedState {
         }
     }
 
-    fn delete_account(&self, username_lower: &str) -> bool {
+    fn delete_account(&self, username_lower: &str) -> Result<bool, String> {
         match &self.store {
             AccountStore::ProxyBridge(client) => client.delete_account(username_lower),
             AccountStore::Local(db) => db
@@ -726,8 +740,24 @@ impl ServerSharedState {
                     "DELETE FROM accounts WHERE username_lower = ?1",
                     &[DbValue::from(username_lower)],
                 )
-                .map_or(false, |n| n > 0),
+                .map(|n| n > 0)
+                .map_err(|err| err.to_string()),
         }
+    }
+
+    fn unregister_from_player(&self, player: *const c_void, target: &str) {
+        let (message, color) = match self.delete_account(&target.to_ascii_lowercase()) {
+            Ok(true) => ("✔ Unregistered '{player}'.", COLOR_GREEN),
+            Ok(false) => ("✖ Account '{player}' not found.", COLOR_RED),
+            Err(err) => {
+                error!("Could not unregister vLogin account '{target}': {err}");
+                (
+                    "✖ Could not unregister '{player}'. See the server console for details.",
+                    COLOR_RED,
+                )
+            }
+        };
+        self.send_msg_args(player, message, &[("player", target)], color);
     }
 
     fn count_offline_for_ip(&self, ip: &str) -> usize {
@@ -1157,21 +1187,7 @@ impl ServerSharedState {
                     self.send_msg(player, "Usage: /unregister <player>", COLOR_RED);
                     return true;
                 }
-                if self.delete_account(&args[0].to_ascii_lowercase()) {
-                    self.send_msg_args(
-                        player,
-                        "✔ Unregistered '{player}'.",
-                        &[("player", args[0])],
-                        COLOR_GREEN,
-                    );
-                } else {
-                    self.send_msg_args(
-                        player,
-                        "✖ Account '{player}' not found.",
-                        &[("player", args[0])],
-                        COLOR_RED,
-                    );
-                }
+                self.unregister_from_player(player, args[0]);
                 true
             }
             Some("premium") => {
@@ -1261,21 +1277,7 @@ impl ServerSharedState {
                         self.send_msg(player, "✔ vLogin configuration reloaded.", COLOR_GREEN);
                     }
                     Some("unregister") if args.len() >= 2 => {
-                        if self.delete_account(&args[1].to_ascii_lowercase()) {
-                            self.send_msg_args(
-                                player,
-                                "✔ Unregistered '{player}'.",
-                                &[("player", args[1])],
-                                COLOR_GREEN,
-                            );
-                        } else {
-                            self.send_msg_args(
-                                player,
-                                "✖ Account '{player}' not found.",
-                                &[("player", args[1])],
-                                COLOR_RED,
-                            );
-                        }
+                        self.unregister_from_player(player, args[1]);
                     }
                     Some("info") if args.len() >= 2 => {
                         if let Ok(Some(acc)) = self.get_account(&args[1].to_ascii_lowercase()) {
@@ -1440,6 +1442,31 @@ pub extern "C" fn server_plugin_init_chat_api_v1(send_component: SendJavaChatCom
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn server_plugin_init_console_api_v1(register_command: RegisterConsoleCommandFn) {
+    let _ = REGISTER_CONSOLE_COMMAND.set(register_command);
+}
+
+extern "C" fn console_unregister(args: *const u8, args_len: usize) -> u8 {
+    let Some(state) = SERVER_STATE.get() else {
+        return 0;
+    };
+    let mut args = unsafe { read_str(args, args_len) }.split_whitespace();
+    let (level, message) = match (args.next(), args.next()) {
+        (Some(target), None) => match state.delete_account(&target.to_ascii_lowercase()) {
+            Ok(true) => (
+                0,
+                format!("Unregistered account '{target}' from {}.", state.store.label()),
+            ),
+            Ok(false) => (1, format!("Account '{target}' not found.")),
+            Err(err) => (2, format!("Could not unregister account '{target}': {err}")),
+        },
+        _ => (1, "Usage: unregister <player>".to_string()),
+    };
+    (state.host.log_message)(state.host.ctx, level, message.as_ptr(), message.len());
+    u8::from(level == 0)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn server_plugin_init(host: ServerPluginHostApi) -> i32 {
     let mut buf = [0u8; 4096];
     let len = (host.get_data_folder)(host.ctx, buf.as_mut_ptr(), buf.len());
@@ -1479,12 +1506,24 @@ pub extern "C" fn server_plugin_init(host: ServerPluginHostApi) -> i32 {
         "changepass,cp,mudarsenha,trocarsenha",
         0,
     );
-    register_cmd(
-        "unregister",
-        "Unregister a player account (Admin)",
-        "unreg,desregistrar",
-        1,
-    );
+    let unregister = "unregister";
+    let description = "Unregister a player account (Admin)";
+    let aliases = "unreg,desregistrar";
+    if let Some(register) = REGISTER_CONSOLE_COMMAND.get() {
+        register(
+            host.ctx,
+            unregister.as_ptr(),
+            unregister.len(),
+            description.as_ptr(),
+            description.len(),
+            aliases.as_ptr(),
+            aliases.len(),
+            1,
+            console_unregister,
+        );
+    } else {
+        register_cmd(unregister, description, aliases, 1);
+    }
     register_cmd(
         "premium",
         "Choose an Original account or migrate an existing account",
@@ -1659,6 +1698,11 @@ mod tests {
 
         state.handle_join(null(), "OriginalPlayer", original, ip, false);
         assert!(!state.pending.contains_key(&original));
+
+        assert!(state.delete_account("originalplayer").unwrap());
+        assert!(!state.delete_account("originalplayer").unwrap());
+        state.handle_join(null(), "OriginalPlayer", original, ip, false);
+        assert!(state.pending.get(&original).unwrap().step == AuthStep::ChooseAccount);
 
         drop(state);
         fs::remove_file(data_dir.join("accounts.db")).unwrap();

@@ -377,14 +377,23 @@ impl ProxySharedState {
         }
     }
 
-    fn delete_account(&self, username_lower: &str) -> bool {
+    fn delete_account(&self, username_lower: &str) -> Result<bool, String> {
         self.db
             .execute(
                 "DELETE FROM accounts WHERE username_lower = ?1",
                 &[DbValue::from(username_lower)],
             )
             .map(|n| n > 0)
-            .unwrap_or(false)
+            .map_err(|err| err.to_string())
+    }
+
+    fn unregister_from_console(&self, host: &ProxyPluginHostApi, target: &str) {
+        let (level, message) = match self.delete_account(&target.to_ascii_lowercase()) {
+            Ok(true) => (0, format!("Unregistered account '{target}' from Proxy DB.")),
+            Ok(false) => (1, format!("Account '{target}' not found.")),
+            Err(err) => (2, format!("Could not unregister account '{target}': {err}")),
+        };
+        host_log(host, level, &message);
     }
 
     fn count_offline_accounts_for_ip(&self, ip: &str) -> usize {
@@ -452,8 +461,9 @@ impl ProxySharedState {
                     }
                 }
             }
-            BridgeOp::DeleteAccount { username_lower } => BridgeResponse::Deleted {
-                deleted: self.delete_account(&username_lower),
+            BridgeOp::DeleteAccount { username_lower } => match self.delete_account(&username_lower) {
+                Ok(deleted) => BridgeResponse::Deleted { deleted },
+                Err(message) => BridgeResponse::Error { message },
             },
             BridgeOp::CountOfflineForIp { ip } => BridgeResponse::Count {
                 count: self.count_offline_accounts_for_ip(&ip),
@@ -484,11 +494,7 @@ impl ProxySharedState {
                     host_log(host, 1, "Usage: unregister <player>");
                     return true;
                 };
-                if self.delete_account(&target.to_ascii_lowercase()) {
-                    host_log(host, 0, &format!("Unregistered account '{target}' from Proxy DB."));
-                } else {
-                    host_log(host, 1, &format!("Account '{target}' not found."));
-                }
+                self.unregister_from_console(host, target);
                 true
             }
             "vlogin" => {
@@ -520,11 +526,7 @@ impl ProxySharedState {
                         }
                     }
                     Some("unregister") if args.len() >= 2 => {
-                        if self.delete_account(&args[1].to_ascii_lowercase()) {
-                            host_log(host, 0, &format!("Unregistered account '{}'.", args[1]));
-                        } else {
-                            host_log(host, 1, &format!("Account '{}' not found.", args[1]));
-                        }
+                        self.unregister_from_console(host, args[1]);
                     }
                     Some("changepassword") if args.len() >= 3 => {
                         let lower = args[1].to_ascii_lowercase();
