@@ -11,7 +11,8 @@ Universal single-binary authentication plugin for **Vultrite Server** and **Vult
   - **Proxy Mode** (behind Vultrite Proxy): centralizes `accounts.db` on the Proxy via an authenticated local TCP JSON bridge (`127.0.0.1:25578`) and enforces that `vLogin` is also installed on the Proxy.
 - **Argon2id + SQLite WAL**: Memory-hard password hashing with per-user CSPRNG salts and pluggable SQLite database backend.
 - **Original (Premium) & Cracked Support**:
-  - Automatic Premium login is available on standalone servers in online mode. With ABI 11, a backend behind the proxy uses passwords and saved sessions. A previously registered Premium account without a password needs an administrator to set one before it can log in through the proxy.
+  - On their first join, Java players click **Cracked** or **Original** in chat on Vultrite builds that provide the native chat extension. Other clients and older Vultrite builds use `/original` or `/cracked`. Original registration requires a standalone server that verifies the player's identity in online mode, with `auto_login_premium` enabled. Cracked registration uses `/register` to set a password.
+  - Existing accounts keep their registered account type. With ABI 11, a backend behind the proxy uses passwords and saved sessions. Update vLogin on both the proxy and the backend when deploying this version. A previously registered Premium account without a password needs an administrator to set one before it can log in through the proxy.
   - `/premium <password>` lets cracked players who bought Minecraft with the same nickname migrate safely (verified against the official Mojang API + password check).
   - Session persistence, anti-hijack, anti-case-spoofing, IP registration limits, brute-force lockout, movement freeze, and chat/command lock until authenticated.
 - **Automatic 59-Language Translation (`i18n`) on Server**:
@@ -25,7 +26,9 @@ Universal single-binary authentication plugin for **Vultrite Server** and **Vult
 
 | Command | Aliases | Permission | Description |
 | --- | --- | --- | --- |
-| `/register <pass> <pass>` | `/reg`, `/registrar` | Everyone | Register a new account |
+| `/original` | `/premium` | New players | Register with a verified Original account |
+| `/cracked` | — | New players | Start password registration |
+| `/register <pass> <pass>` | `/reg`, `/registrar` | New players | Register a Cracked account with a password |
 | `/login <pass>` | `/l`, `/logar`, `/entrar` | Everyone | Authenticate your session |
 | `/changepassword <old> <new>` | `/changepass`, `/cp`, `/mudarsenha`, `/trocarsenha` | Authenticated | Change your password |
 | `/premium <password>` | `/original` | Authenticated | Migrate a cracked account to Original (verified via Mojang API) |

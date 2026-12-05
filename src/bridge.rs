@@ -20,6 +20,7 @@ pub struct BridgeRequest {
 pub enum BridgeOp {
     Ping,
     GetAccount { username_lower: String },
+    CreateAccount { account: WireAccount },
     UpsertAccount { account: WireAccount },
     DeleteAccount { username_lower: String },
     CountOfflineForIp { ip: String },
@@ -71,6 +72,7 @@ impl WireAccount {
 pub enum BridgeResponse {
     Pong,
     Account { account: Option<WireAccount> },
+    Created { created: bool },
     Ok,
     Deleted { deleted: bool },
     Count { count: usize },
@@ -188,6 +190,16 @@ impl BridgeClient {
                         .ok_or_else(|| "Invalid account UUID".to_string())
                 })
                 .transpose(),
+            BridgeResponse::Error { message } => Err(message),
+            _ => Err("Unexpected response from vLogin Proxy bridge".to_string()),
+        }
+    }
+
+    pub fn create_account(&self, account: &AccountRecord) -> Result<bool, String> {
+        match self.call(BridgeOp::CreateAccount {
+            account: WireAccount::from(account),
+        })? {
+            BridgeResponse::Created { created } => Ok(created),
             BridgeResponse::Error { message } => Err(message),
             _ => Err("Unexpected response from vLogin Proxy bridge".to_string()),
         }

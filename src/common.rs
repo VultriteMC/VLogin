@@ -3,6 +3,7 @@ use argon2::Argon2;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+use vultrite_proxy::db::{Database, DbError, DbValue};
 
 pub const ACCOUNTS_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS accounts (
@@ -44,6 +45,25 @@ pub struct AccountRecord {
     pub registered_ip: String,
     pub last_ip: String,
     pub last_login_unix: u64,
+}
+
+pub(crate) fn create_account(db: &Database, account: &AccountRecord) -> Result<bool, DbError> {
+    db.execute(
+        "INSERT INTO accounts (username_lower, username, uuid, premium, password_hash, registered_ip, last_ip, last_login_unix)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(username_lower) DO NOTHING",
+        &[
+            DbValue::from(account.username.to_ascii_lowercase()),
+            DbValue::from(account.username.as_str()),
+            DbValue::from(account.uuid.to_string()),
+            DbValue::from(account.premium),
+            DbValue::from(account.password_hash.clone()),
+            DbValue::from(account.registered_ip.as_str()),
+            DbValue::from(account.last_ip.as_str()),
+            DbValue::from(account.last_login_unix),
+        ],
+    )
+    .map(|rows| rows == 1)
 }
 
 /// Auth decision forwarded from Vultrite Proxy to Vultrite Server via signed `vlogin_auth` property.

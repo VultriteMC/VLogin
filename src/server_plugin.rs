@@ -5,7 +5,8 @@
 
 use crate::bridge::BridgeClient;
 use crate::common::{
-    ACCOUNTS_SCHEMA_SQL, AccountRecord, hash_password, now_unix, validate_password, verify_password,
+    ACCOUNTS_SCHEMA_SQL, AccountRecord, create_account, hash_password, now_unix, validate_password,
+    verify_password,
 };
 use crate::i18n::{I18nConfig, TranslationProviderKind, Translator};
 use dashmap::DashMap;
@@ -152,9 +153,27 @@ unsafe fn read_str<'a>(ptr: *const u8, len: usize) -> &'a str {
 }
 
 const WELCOME_TITLE: &str = "Welcome!";
+const CHOOSE_ACCOUNT_TITLE: &str = "Choose your account type";
+const CHOOSE_ACCOUNT_PROMPT: &str = "» Original account: {original} | Cracked account: {cracked}";
+const CRACKED_LABEL: &str = "CRACKED";
+const ORIGINAL_LABEL: &str = "ORIGINAL";
+const REGISTER_CRACKED_PROMPT: &str =
+    "» Register a Cracked account using: {register} <your password> <password confirmation>";
+const ORIGINAL_UNAVAILABLE: &str =
+    "✖ Original login requires a server that verifies your account.";
 
 const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     WELCOME_TITLE,
+    CHOOSE_ACCOUNT_TITLE,
+    CHOOSE_ACCOUNT_PROMPT,
+    CRACKED_LABEL,
+    ORIGINAL_LABEL,
+    REGISTER_CRACKED_PROMPT,
+    ORIGINAL_UNAVAILABLE,
+    "Usage: /cracked",
+    "✖ Only new accounts can choose an account type.",
+    "✔ Original account registered and logged in successfully!",
+    "✖ This account was already registered. Please reconnect to sign in.",
     "Authenticated automatically (Original Account)",
     "Logged in automatically via Premium",
     "✔ Logged in automatically via Original (Premium) account.",
@@ -162,15 +181,13 @@ const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     "✔ Session restored automatically.",
     "Type: /login <password>",
     "» Please log in using: /login <your password>",
-    "Type: /register <pass> <pass>",
-    "» Welcome! Register using: /register <your password> <password confirmation>",
+    "Type: /register <your password> <password confirmation>",
     "✔ You are already authenticated!",
     "Usage: /register <your password> <password confirmation>",
     "✖ Passwords do not match!",
     "✖ Password too short! Minimum {min} characters.",
     "✖ Password too long! Maximum {max} characters.",
     "✖ That password is too weak! Choose a stronger password.",
-    "✖ Account already registered! Use /login <password>.",
     "✖ Maximum accounts per IP ({max}) reached.",
     "✖ Internal authentication error.",
     "Registered successfully!",
@@ -205,7 +222,6 @@ const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     "✖ This Premium account requires a verified login or a password set by an administrator.",
     "vLogin [{player}] | Premium: {premium} | Last IP: {last_ip} | Reg IP: {reg_ip}",
     "Usage: /vlogin <reload|info <player>|unregister <player>|changepassword <player> <newpass>>",
-    "✖ Please authenticate first using /login or /register.",
     "Authentication timed out! Please reconnect.",
     "✖ Please register first using /register <your password> <password confirmation>.",
     "✖ Please log in first using /login <your password>.",
@@ -285,21 +301,14 @@ impl AccountStore {
     }
 }
 
-/// Inspects `vultrite.toml` (or `config/features.toml`) to detect whether the server is running behind a proxy.
-fn detect_proxy_enabled() -> bool {
-    let Ok(raw) = fs::read_to_string("vultrite.toml") else {
-        return false;
-    };
-    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
-        return false;
-    };
-    let Some(proxy) = val.get("networking").and_then(|n| n.get("proxy")) else {
+fn proxy_enabled(networking: Option<&toml::Value>) -> bool {
+    let Some(proxy) = networking.and_then(|n| n.get("proxy")) else {
         return false;
     };
     if proxy.get("enabled").and_then(toml::Value::as_bool) == Some(true) {
         return true;
     }
-    for sub in ["velocity", "bungeecord", "vultrite_proxy"] {
+    for sub in ["velocity", "bungeecord", "vultrite_proxy", "vine"] {
         if proxy
             .get(sub)
             .and_then(|s| s.get("enabled"))
@@ -334,8 +343,16 @@ fn verify_mojang_original_account(username: &str) -> Result<Uuid, &'static str> 
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthStep {
+    ChooseAccount,
+    RegisterCracked,
+    Login,
+}
+
 struct PendingAuth {
-    registered: bool,
+    step: AuthStep,
+    original_available: bool,
     failed_attempts: u32,
 }
 
@@ -344,12 +361,15 @@ struct ServerSharedState {
     data_dir: PathBuf,
     config: RwLock<ServerVLoginConfig>,
     proxy_mode: bool,
+    host_verifies_identity: bool,
     store: AccountStore,
     i18n: Translator,
     pending: DashMap<Uuid, PendingAuth>,
 }
 
 static SERVER_STATE: OnceLock<Arc<ServerSharedState>> = OnceLock::new();
+type SendJavaChatComponentFn = extern "C" fn(*const c_void, *const u8, usize) -> u8;
+static SEND_JAVA_CHAT_COMPONENT: OnceLock<SendJavaChatComponentFn> = OnceLock::new();
 
 impl ServerSharedState {
     fn load(host: ServerPluginHostApi, data_dir: &Path) -> Result<Arc<Self>, String> {
@@ -368,7 +388,19 @@ impl ServerSharedState {
             cfg
         };
 
-        let proxy_mode = detect_proxy_enabled();
+        let server_config = fs::read_to_string("vultrite.toml")
+            .ok()
+            .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok());
+        let networking = server_config
+            .as_ref()
+            .and_then(|config| config.get("networking"));
+        let proxy_mode = proxy_enabled(networking);
+        let encryption = networking.and_then(|n| n.get("encryption"));
+        let bedrock_auth = networking.and_then(|n| n.get("bedrock_authentication"));
+        let host_verifies_identity = !proxy_mode
+            && encryption.and_then(toml::Value::as_bool) != Some(false)
+            && bedrock_auth.and_then(|auth| auth.get("enabled")).and_then(toml::Value::as_bool)
+                != Some(false);
         let store = if proxy_mode {
             let client = BridgeClient::new(
                 config.proxy_bridge_addr.clone(),
@@ -421,6 +453,7 @@ impl ServerSharedState {
             data_dir: data_dir.to_path_buf(),
             config: RwLock::new(config),
             proxy_mode,
+            host_verifies_identity,
             store,
             i18n,
             pending: DashMap::new(),
@@ -505,6 +538,7 @@ impl ServerSharedState {
                 return Some("unregister");
             }
             "premium" | "original" => return Some("premium"),
+            "cracked" => return Some("cracked"),
             "vlogin" => return Some("vlogin"),
             _ => {}
         }
@@ -706,6 +740,85 @@ impl ServerSharedState {
         }
     }
 
+    fn send_account_choices(&self, player: *const c_void) {
+        if let Some(send_component) = SEND_JAVA_CHAT_COMPONENT.get() {
+            let locale = self.player_locale(player);
+            let locale = locale.as_deref();
+            let choice = |label, command, color| {
+                serde_json::json!({
+                    "text": format!("[{}]", self.i18n.tr_text(locale, label)),
+                    "color": color,
+                    "bold": true,
+                    "underlined": true,
+                    "click_event": { "action": "run_command", "command": command }
+                })
+            };
+            let component = serde_json::json!({
+                "text": format!("» {}  ", self.i18n.tr_text(locale, CHOOSE_ACCOUNT_TITLE)),
+                "extra": [
+                    choice(CRACKED_LABEL, "/cracked", "green"),
+                    { "text": "  " },
+                    choice(ORIGINAL_LABEL, "/original", "aqua")
+                ]
+            })
+            .to_string();
+            if send_component(player, component.as_ptr(), component.len()) != 0 {
+                return;
+            }
+        }
+        self.send_msg_args(
+            player,
+            CHOOSE_ACCOUNT_PROMPT,
+            &[("original", "/original"), ("cracked", "/cracked")],
+            COLOR_YELLOW,
+        );
+    }
+
+    fn send_auth_prompt(&self, player: *const c_void, step: AuthStep) {
+        match step {
+            AuthStep::ChooseAccount => self.send_account_choices(player),
+            AuthStep::RegisterCracked => self.send_msg_args(
+                player,
+                REGISTER_CRACKED_PROMPT,
+                &[("register", "/register")],
+                COLOR_YELLOW,
+            ),
+            AuthStep::Login => self.send_msg(
+                player,
+                "» Please log in using: /login <your password>",
+                COLOR_YELLOW,
+            ),
+        }
+    }
+
+    fn register_account(&self, player: *const c_void, account: &AccountRecord) {
+        let result = match &self.store {
+            AccountStore::Local(db) => create_account(db, account).map_err(|err| err.to_string()),
+            AccountStore::ProxyBridge(client) => client.create_account(account),
+        };
+        match result {
+            Ok(true) => {
+                self.pending.remove(&account.uuid);
+                self.send_welcome_title(player, "Registered successfully!", 50);
+                let message = if account.premium {
+                    "✔ Original account registered and logged in successfully!"
+                } else {
+                    "✔ Registered and logged in successfully!"
+                };
+                self.send_msg(player, message, COLOR_GREEN);
+            }
+            Ok(false) => self.send_msg(
+                player,
+                "✖ This account was already registered. Please reconnect to sign in.",
+                COLOR_RED,
+            ),
+            Err(err) => {
+                warn!("vLogin account registration failed: {err}");
+                self.send_msg(player, "✖ Internal authentication error.", COLOR_RED);
+            }
+        }
+    }
+
     fn handle_join(
         self: &Arc<Self>,
         player: *const c_void,
@@ -726,19 +839,13 @@ impl ServerSharedState {
             }
         };
 
-        let is_premium = cfg.auto_login_premium && !self.proxy_mode && online_mode;
-
-        if is_premium {
-            let mut acc = existing.unwrap_or_else(|| AccountRecord {
-                username: name.to_string(),
-                uuid,
-                premium: true,
-                password_hash: None,
-                registered_ip: ip_str.to_string(),
-                last_ip: ip_str.to_string(),
-                last_login_unix: now,
-            });
-            acc.premium = true;
+        let original_available = cfg.auto_login_premium && self.host_verifies_identity && online_mode;
+        if original_available
+            && let Some(mut acc) = existing
+                .as_ref()
+                .filter(|a| a.premium && a.uuid == uuid)
+                .cloned()
+        {
             acc.last_ip = ip_str.to_string();
             acc.last_login_unix = now;
             self.upsert_account(&acc);
@@ -782,36 +889,37 @@ impl ServerSharedState {
             return;
         }
 
+        let step = if is_registered {
+            AuthStep::Login
+        } else {
+            AuthStep::ChooseAccount
+        };
         self.pending.insert(
             uuid,
             PendingAuth {
-                registered: is_registered,
+                step,
+                original_available,
                 failed_attempts: 0,
             },
         );
 
         let stay_ticks = (cfg.login_timeout_secs.max(15) * 20) as i32;
-        if is_registered {
-            self.send_welcome_title(player, "Type: /login <password>", stay_ticks);
-            self.send_msg(
-                player,
-                "» Please log in using: /login <your password>",
-                COLOR_YELLOW,
-            );
+        let subtitle = if is_registered {
+            "Type: /login <password>"
         } else {
-            self.send_welcome_title(player, "Type: /register <pass> <pass>", stay_ticks);
-            self.send_msg(
-                player,
-                "» Welcome! Register using: /register <your password> <password confirmation>",
-                COLOR_GREEN,
-            );
-        }
+            CHOOSE_ACCOUNT_TITLE
+        };
+        self.send_welcome_title(player, subtitle, stay_ticks);
+        self.send_auth_prompt(player, step);
 
-        let state = Arc::clone(self);
+        let state = Arc::downgrade(self);
         let timeout_secs = cfg.login_timeout_secs.max(15);
         let player_locale = self.player_locale(player);
         thread::spawn(move || {
             thread::sleep(Duration::from_secs(timeout_secs));
+            let Some(state) = state.upgrade() else {
+                return;
+            };
             if state.pending.remove(&uuid).is_some() {
                 let uuid_s = uuid.to_string();
                 let msg = state.i18n.tr_text(
@@ -849,11 +957,37 @@ impl ServerSharedState {
         let lower = name.to_ascii_lowercase();
         let locale = self.player_locale(player);
         let action = self.resolve_command_action(locale.as_deref(), &cmd_lower);
+        let pending = self.pending.get(&uuid).map(|p| (p.step, p.original_available));
 
         match action {
+            Some("cracked") => {
+                if !args.is_empty() {
+                    self.send_msg(player, "Usage: /cracked", COLOR_YELLOW);
+                    return true;
+                }
+                if let Some(mut auth) = self.pending.get_mut(&uuid)
+                    && auth.step != AuthStep::Login
+                {
+                    auth.step = AuthStep::RegisterCracked;
+                    drop(auth);
+                    self.send_welcome_title(
+                        player,
+                        "Type: /register <your password> <password confirmation>",
+                        60,
+                    );
+                    self.send_auth_prompt(player, AuthStep::RegisterCracked);
+                } else {
+                    self.send_msg(player, "✖ Only new accounts can choose an account type.", COLOR_RED);
+                }
+                true
+            }
             Some("register") => {
-                if !self.pending.contains_key(&uuid) {
+                let Some((step, _)) = pending else {
                     self.send_msg(player, "✔ You are already authenticated!", COLOR_YELLOW);
+                    return true;
+                };
+                if step == AuthStep::Login {
+                    self.send_auth_prompt(player, AuthStep::Login);
                     return true;
                 }
                 if args.len() != 2 {
@@ -877,18 +1011,6 @@ impl ServerSharedState {
                 ) {
                     return true;
                 }
-                let Ok(existing) = self.get_account(&lower) else {
-                    self.send_msg(player, "✖ Internal authentication error.", COLOR_RED);
-                    return true;
-                };
-                if existing.is_some_and(|a| a.premium || a.password_hash.is_some()) {
-                    self.send_msg(
-                        player,
-                        "✖ Account already registered! Use /login <password>.",
-                        COLOR_RED,
-                    );
-                    return true;
-                }
                 if cfg.max_accounts_per_ip > 0
                     && self.count_offline_for_ip(ip_str) >= cfg.max_accounts_per_ip
                 {
@@ -904,7 +1026,7 @@ impl ServerSharedState {
                     self.send_msg(player, "✖ Internal authentication error.", COLOR_RED);
                     return true;
                 };
-                self.upsert_account(&AccountRecord {
+                self.register_account(player, &AccountRecord {
                     username: name.to_string(),
                     uuid,
                     premium: false,
@@ -913,14 +1035,15 @@ impl ServerSharedState {
                     last_ip: ip_str.to_string(),
                     last_login_unix: now_unix(),
                 });
-                self.pending.remove(&uuid);
-                self.send_welcome_title(player, "Registered successfully!", 50);
-                self.send_msg(player, "✔ Registered and logged in successfully!", COLOR_GREEN);
                 true
             }
             Some("login") => {
-                if !self.pending.contains_key(&uuid) {
+                let Some((step, _)) = pending else {
                     self.send_msg(player, "✔ You are already authenticated!", COLOR_YELLOW);
+                    return true;
+                };
+                if step != AuthStep::Login {
+                    self.send_auth_prompt(player, step);
                     return true;
                 }
                 if args.len() != 1 {
@@ -1037,8 +1160,23 @@ impl ServerSharedState {
                 true
             }
             Some("premium") => {
-                if self.pending.contains_key(&uuid) {
-                    self.send_msg(player, "✖ You must log in first.", COLOR_RED);
+                if let Some((step, original_available)) = pending {
+                    if step == AuthStep::Login || !args.is_empty() {
+                        self.send_auth_prompt(player, step);
+                    } else if original_available {
+                        self.register_account(player, &AccountRecord {
+                            username: name.to_string(),
+                            uuid,
+                            premium: true,
+                            password_hash: None,
+                            registered_ip: ip_str.to_string(),
+                            last_ip: ip_str.to_string(),
+                            last_login_unix: now_unix(),
+                        });
+                    } else {
+                        self.send_msg(player, ORIGINAL_UNAVAILABLE, COLOR_RED);
+                        self.send_account_choices(player);
+                    }
                     return true;
                 }
                 let Ok(Some(mut acc)) = self.get_account(&lower) else {
@@ -1185,13 +1323,8 @@ impl ServerSharedState {
                 true
             }
             _ => {
-                if self.pending.contains_key(&uuid) {
-                    let msg = if self.pending.get(&uuid).is_some_and(|p| p.registered) {
-                        "✖ Please log in first: /login <your password>"
-                    } else {
-                        "✖ Please register first: /register <your password> <password confirmation>"
-                    };
-                    self.send_msg(player, msg, COLOR_RED);
+                if let Some((step, _)) = pending {
+                    self.send_auth_prompt(player, step);
                     true
                 } else {
                     false
@@ -1252,12 +1385,9 @@ extern "C" fn cb_chat(player: *const c_void, uuid: *const u8, uuid_len: usize) -
     let Ok(parsed_uuid) = Uuid::parse_str(uuid_s) else {
         return 0;
     };
-    if state.pending.contains_key(&parsed_uuid) {
-        state.send_msg(
-            player,
-            "✖ Please authenticate first using /login or /register.",
-            COLOR_RED,
-        );
+    let step = state.pending.get(&parsed_uuid).map(|auth| auth.step);
+    if let Some(step) = step {
+        state.send_auth_prompt(player, step);
         1
     } else {
         0
@@ -1287,6 +1417,11 @@ extern "C" fn cb_command(
         return 0;
     };
     u8::from(state.handle_command(player, name_s, parsed_uuid, ip_s, op_level, cmd_s))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn server_plugin_init_chat_api_v1(send_component: SendJavaChatComponentFn) {
+    let _ = SEND_JAVA_CHAT_COMPONENT.set(send_component);
 }
 
 #[unsafe(no_mangle)]
@@ -1335,7 +1470,18 @@ pub extern "C" fn server_plugin_init(host: ServerPluginHostApi) -> i32 {
         "unreg,desregistrar",
         1,
     );
-    register_cmd("premium", "Toggle premium auto-login", "original", 0);
+    register_cmd(
+        "premium",
+        "Choose an Original account or migrate an existing account",
+        "original",
+        0,
+    );
+    register_cmd(
+        "cracked",
+        "Choose password registration for a Cracked account",
+        "",
+        0,
+    );
     register_cmd("vlogin", "vLogin administration commands", "", 1);
 
     (host.register_callbacks)(
@@ -1365,9 +1511,113 @@ pub extern "C" fn server_plugin_unload() {
 
 #[cfg(test)]
 mod tests {
-    use super::{I18nConfig, Translator, WELCOME_TITLE};
+    use super::{
+        ACCOUNTS_SCHEMA_SQL, AccountStore, AuthStep, I18nConfig, ServerPluginCallbacks,
+        ServerPluginHostApi, ServerSharedState, ServerVLoginConfig, Translator, WELCOME_TITLE,
+    };
+    use dashmap::DashMap;
+    use std::ffi::c_void;
     use std::fs;
+    use std::ptr::null;
+    use std::sync::{Arc, RwLock};
     use uuid::Uuid;
+    use vultrite_proxy::db::Database;
+
+    fn test_host() -> ServerPluginHostApi {
+        extern "C" fn get_text(_: *const c_void, _: *mut u8, _: usize) -> usize {
+            0
+        }
+        extern "C" fn title(_: *const c_void, _: *const u8, _: usize, _: *const u8, _: usize, _: i32) {}
+        extern "C" fn message(_: *const c_void, _: *const u8, _: usize, _: u8) {}
+        extern "C" fn kick(_: *const c_void, _: *const u8, _: usize) {}
+        extern "C" fn kick_by_uuid(_: *const c_void, _: *const u8, _: usize, _: *const u8, _: usize) {}
+        extern "C" fn callbacks(_: *const c_void, _: ServerPluginCallbacks) {}
+        extern "C" fn log(_: *const c_void, _: u8, _: *const u8, _: usize) {}
+        extern "C" fn command(
+            _: *const c_void,
+            _: *const u8,
+            _: usize,
+            _: *const u8,
+            _: usize,
+            _: *const u8,
+            _: usize,
+            _: u8,
+        ) {
+        }
+
+        ServerPluginHostApi {
+            ctx: null(),
+            get_data_folder: get_text,
+            send_title: title,
+            send_message: message,
+            kick_player: kick,
+            kick_player_by_uuid: kick_by_uuid,
+            register_callbacks: callbacks,
+            get_player_locale: get_text,
+            log_message: log,
+            register_command: command,
+        }
+    }
+
+    #[test]
+    fn new_players_can_choose_and_existing_accounts_keep_their_type() {
+        let data_dir = std::env::temp_dir().join(format!("vlogin-account-choice-{}", Uuid::new_v4()));
+        fs::create_dir(&data_dir).unwrap();
+        let mut config = ServerVLoginConfig::default();
+        config.i18n.enabled = false;
+        let db = Database::connect(&config.database, &data_dir).unwrap();
+        db.execute_batch(ACCOUNTS_SCHEMA_SQL).unwrap();
+        let i18n = Translator::open(&config.i18n, &data_dir).unwrap();
+        let state = Arc::new(ServerSharedState {
+            host: test_host(),
+            config: RwLock::new(config),
+            data_dir: data_dir.clone(),
+            proxy_mode: false,
+            host_verifies_identity: true,
+            store: AccountStore::Local(db),
+            i18n,
+            pending: DashMap::new(),
+        });
+
+        let cracked = Uuid::new_v4();
+        let original = Uuid::new_v4();
+        let ip = "127.0.0.1";
+        state.handle_join(null(), "CrackedPlayer", cracked, ip, false);
+        assert!(state.pending.get(&cracked).unwrap().step == AuthStep::ChooseAccount);
+        state.handle_command(null(), "CrackedPlayer", cracked, ip, 0, "/original");
+        assert!(state.get_account("crackedplayer").unwrap().is_none());
+        assert!(state.pending.contains_key(&cracked));
+
+        state.handle_command(null(), "CrackedPlayer", cracked, ip, 0, "/cracked");
+        assert!(state.pending.get(&cracked).unwrap().step == AuthStep::RegisterCracked);
+        state.handle_command(
+            null(),
+            "CrackedPlayer",
+            cracked,
+            ip,
+            0,
+            "/register TestPassword123! TestPassword123!",
+        );
+        let account = state.get_account("crackedplayer").unwrap().unwrap();
+        assert!(!account.premium && account.password_hash.is_some());
+        assert!(!state.pending.contains_key(&cracked));
+        state.handle_join(null(), "CrackedPlayer", cracked, "127.0.0.2", true);
+        assert!(state.pending.get(&cracked).unwrap().step == AuthStep::Login);
+
+        state.handle_join(null(), "OriginalPlayer", original, ip, true);
+        assert!(state.pending.get(&original).unwrap().step == AuthStep::ChooseAccount);
+        assert!(state.get_account("originalplayer").unwrap().is_none());
+        state.handle_command(null(), "OriginalPlayer", original, ip, 0, "/original");
+        let account = state.get_account("originalplayer").unwrap().unwrap();
+        assert!(account.premium && account.password_hash.is_none());
+        assert!(!state.pending.contains_key(&original));
+        state.handle_join(null(), "OriginalPlayer", original, ip, true);
+        assert!(!state.pending.contains_key(&original));
+
+        drop(state);
+        fs::remove_file(data_dir.join("accounts.db")).unwrap();
+        fs::remove_dir(data_dir).unwrap();
+    }
 
     #[test]
     fn welcome_uses_the_current_translation_catalog_key() {

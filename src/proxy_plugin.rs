@@ -9,7 +9,8 @@
 
 use crate::bridge::{BridgeOp, BridgeResponse, WireAccount, spawn_bridge_server};
 use crate::common::{
-    ACCOUNTS_SCHEMA_SQL, AccountRecord, AuthDecision, hash_password, is_valid_nickname, now_unix,
+    ACCOUNTS_SCHEMA_SQL, AccountRecord, AuthDecision, create_account, hash_password,
+    is_valid_nickname, now_unix,
 };
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -428,6 +429,19 @@ impl ProxySharedState {
                 },
                 Err(message) => BridgeResponse::Error { message },
             },
+            BridgeOp::CreateAccount { account } => {
+                let Some(account) = account.into_record() else {
+                    return BridgeResponse::Error {
+                        message: "Invalid UUID in account payload".to_string(),
+                    };
+                };
+                match create_account(&self.db, &account) {
+                    Ok(created) => BridgeResponse::Created { created },
+                    Err(err) => BridgeResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
             BridgeOp::UpsertAccount { account } => {
                 if let Some(rec) = account.into_record() {
                     self.upsert_account(&rec);
