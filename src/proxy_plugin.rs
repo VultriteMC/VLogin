@@ -592,10 +592,7 @@ impl ProxySharedState {
                 ));
                 return;
             }
-            if existing.password_hash.is_some()
-                && existing.last_ip == ip_str
-                && now.saturating_sub(existing.last_login_unix) <= cfg.session_timeout_secs
-            {
+            if existing.can_restore_password_session(ev.uuid, &ip_str, now, cfg.session_timeout_secs) {
                 AuthDecision::Session
             } else {
                 AuthDecision::Required

@@ -161,6 +161,10 @@ const REGISTER_CRACKED_PROMPT: &str =
     "» Register a Cracked account using: {register} <your password> <password confirmation>";
 const ORIGINAL_UNAVAILABLE: &str =
     "✖ Original login requires a server that verifies your account.";
+const ORIGINAL_IDENTITY_REQUIRED: &str =
+    "✖ Reconnect with a verified login to use this Original account's identity.";
+const CRACKED_NAME_RESERVED: &str =
+    "✖ This name is already registered as Original on this server. Reconnect with another name to register as Cracked.";
 
 const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     WELCOME_TITLE,
@@ -170,6 +174,8 @@ const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     ORIGINAL_LABEL,
     REGISTER_CRACKED_PROMPT,
     ORIGINAL_UNAVAILABLE,
+    ORIGINAL_IDENTITY_REQUIRED,
+    CRACKED_NAME_RESERVED,
     "Usage: /cracked",
     "✖ Only new accounts can choose an account type.",
     "✔ Original account registered and logged in successfully!",
@@ -219,7 +225,6 @@ const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     "✔ Changed password for '{player}'.",
     "✖ Account '{player}' not found.",
     "✖ The vLogin account service is unavailable.",
-    "✖ This Premium account requires a verified login or a password set by an administrator.",
     "vLogin [{player}] | Premium: {premium} | Last IP: {last_ip} | Reg IP: {reg_ip}",
     "Usage: /vlogin <reload|info <player>|unregister <player>|changepassword <player> <newpass>>",
     "Authentication timed out! Please reconnect.",
@@ -346,6 +351,7 @@ fn verify_mojang_original_account(username: &str) -> Result<Uuid, &'static str> 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AuthStep {
     ChooseAccount,
+    ChooseWithReservedName,
     RegisterCracked,
     Login,
 }
@@ -776,7 +782,9 @@ impl ServerSharedState {
 
     fn send_auth_prompt(&self, player: *const c_void, step: AuthStep) {
         match step {
-            AuthStep::ChooseAccount => self.send_account_choices(player),
+            AuthStep::ChooseAccount | AuthStep::ChooseWithReservedName => {
+                self.send_account_choices(player);
+            }
             AuthStep::RegisterCracked => self.send_msg_args(
                 player,
                 REGISTER_CRACKED_PROMPT,
@@ -839,7 +847,8 @@ impl ServerSharedState {
             }
         };
 
-        let original_available = cfg.auto_login_premium && self.host_verifies_identity && online_mode;
+        let identity_verified = self.host_verifies_identity && online_mode;
+        let original_available = cfg.auto_login_premium && identity_verified;
         if original_available
             && let Some(mut acc) = existing
                 .as_ref()
@@ -866,17 +875,13 @@ impl ServerSharedState {
         let is_registered = existing
             .as_ref()
             .is_some_and(|a| a.password_hash.is_some());
-        if !is_registered && existing.as_ref().is_some_and(|a| a.premium) {
-            self.kick(
-                player,
-                "✖ This Premium account requires a verified login or a password set by an administrator.",
-            );
+        let reserved_original = existing.as_ref().filter(|a| a.premium && !is_registered);
+        if !identity_verified && reserved_original.is_some_and(|account| account.uuid == uuid) {
+            self.kick(player, ORIGINAL_IDENTITY_REQUIRED);
             return;
         }
         let session_valid = existing.as_ref().is_some_and(|a| {
-            a.password_hash.is_some()
-                && a.last_ip == ip_str
-                && now.saturating_sub(a.last_login_unix) <= cfg.session_timeout_secs
+            a.can_restore_password_session(uuid, ip_str, now, cfg.session_timeout_secs)
         });
 
         if session_valid {
@@ -891,6 +896,8 @@ impl ServerSharedState {
 
         let step = if is_registered {
             AuthStep::Login
+        } else if reserved_original.is_some() {
+            AuthStep::ChooseWithReservedName
         } else {
             AuthStep::ChooseAccount
         };
@@ -898,7 +905,7 @@ impl ServerSharedState {
             uuid,
             PendingAuth {
                 step,
-                original_available,
+                original_available: original_available && step == AuthStep::ChooseAccount,
                 failed_attempts: 0,
             },
         );
@@ -965,6 +972,10 @@ impl ServerSharedState {
                     self.send_msg(player, "Usage: /cracked", COLOR_YELLOW);
                     return true;
                 }
+                if pending.is_some_and(|(step, _)| step == AuthStep::ChooseWithReservedName) {
+                    self.send_msg(player, CRACKED_NAME_RESERVED, COLOR_RED);
+                    return true;
+                }
                 if let Some(mut auth) = self.pending.get_mut(&uuid)
                     && auth.step != AuthStep::Login
                 {
@@ -988,6 +999,10 @@ impl ServerSharedState {
                 };
                 if step == AuthStep::Login {
                     self.send_auth_prompt(player, AuthStep::Login);
+                    return true;
+                }
+                if step == AuthStep::ChooseWithReservedName {
+                    self.send_msg(player, CRACKED_NAME_RESERVED, COLOR_RED);
                     return true;
                 }
                 if args.len() != 2 {
@@ -1604,6 +1619,13 @@ mod tests {
         state.handle_join(null(), "CrackedPlayer", cracked, "127.0.0.2", true);
         assert!(state.pending.get(&cracked).unwrap().step == AuthStep::Login);
 
+        let same_name_original = Uuid::new_v4();
+        state.handle_join(null(), "CrackedPlayer", same_name_original, ip, true);
+        assert!(state.pending.get(&same_name_original).unwrap().step == AuthStep::Login);
+        let account = state.get_account("crackedplayer").unwrap().unwrap();
+        assert_eq!(account.uuid, cracked);
+        assert!(!account.premium && account.password_hash.is_some());
+
         state.handle_join(null(), "OriginalPlayer", original, ip, true);
         assert!(state.pending.get(&original).unwrap().step == AuthStep::ChooseAccount);
         assert!(state.get_account("originalplayer").unwrap().is_none());
@@ -1612,6 +1634,30 @@ mod tests {
         assert!(account.premium && account.password_hash.is_none());
         assert!(!state.pending.contains_key(&original));
         state.handle_join(null(), "OriginalPlayer", original, ip, true);
+        assert!(!state.pending.contains_key(&original));
+
+        let other_identity = Uuid::new_v4();
+        state.handle_join(null(), "OriginalPlayer", other_identity, ip, false);
+        assert!(
+            state.pending.get(&other_identity).unwrap().step == AuthStep::ChooseWithReservedName
+        );
+        state.handle_command(null(), "OriginalPlayer", other_identity, ip, 0, "/cracked");
+        state.handle_command(
+            null(),
+            "OriginalPlayer",
+            other_identity,
+            ip,
+            0,
+            "/register TestPassword123! TestPassword123!",
+        );
+        assert!(
+            state.pending.get(&other_identity).unwrap().step == AuthStep::ChooseWithReservedName
+        );
+        let account = state.get_account("originalplayer").unwrap().unwrap();
+        assert_eq!(account.uuid, original);
+        assert!(account.premium && account.password_hash.is_none());
+
+        state.handle_join(null(), "OriginalPlayer", original, ip, false);
         assert!(!state.pending.contains_key(&original));
 
         drop(state);

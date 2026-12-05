@@ -13,6 +13,8 @@ Universal single-binary authentication plugin for **Vultrite Server** and **Vult
 - **Original (Premium) & Cracked Support**:
   - On their first join, Java players click **Cracked** or **Original** in chat on Vultrite builds that provide the native chat extension. Other clients and older Vultrite builds use `/original` or `/cracked`. Original registration requires a standalone server that verifies the player's identity in online mode, with `auto_login_premium` enabled. Cracked registration uses `/register` to set a password.
   - Existing accounts keep their registered account type. With ABI 11, a backend behind the proxy uses passwords and saved sessions. Update vLogin on both the proxy and the backend when deploying this version. A previously registered Premium account without a password needs an administrator to set one before it can log in through the proxy.
+  - The first registration on this server determines the account type for a name. A Cracked player can register a name that exists on Mojang if it is free here. An Original client joining later under a name registered as Cracked uses the existing password login. Saved password sessions require the same UUID and IP.
+  - If a different identity joins with a name already registered as Original on this server, vLogin offers the account choices and asks for a different name when the player selects Cracked.
   - `/premium <password>` lets cracked players who bought Minecraft with the same nickname migrate safely (verified against the official Mojang API + password check).
   - Session persistence, anti-hijack, anti-case-spoofing, IP registration limits, brute-force lockout, movement freeze, and chat/command lock until authenticated.
 - **Automatic 59-Language Translation (`i18n`) on Server**:

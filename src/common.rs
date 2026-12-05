@@ -47,6 +47,21 @@ pub struct AccountRecord {
     pub last_login_unix: u64,
 }
 
+impl AccountRecord {
+    pub(crate) fn can_restore_password_session(
+        &self,
+        uuid: Uuid,
+        ip: &str,
+        now: u64,
+        timeout_secs: u64,
+    ) -> bool {
+        self.password_hash.is_some()
+            && self.uuid == uuid
+            && self.last_ip == ip
+            && now.saturating_sub(self.last_login_unix) <= timeout_secs
+    }
+}
+
 pub(crate) fn create_account(db: &Database, account: &AccountRecord) -> Result<bool, DbError> {
     db.execute(
         "INSERT INTO accounts (username_lower, username, uuid, premium, password_hash, registered_ip, last_ip, last_login_unix)
