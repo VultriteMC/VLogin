@@ -154,9 +154,10 @@ unsafe fn read_str<'a>(ptr: *const u8, len: usize) -> &'a str {
     std::str::from_utf8(bytes).unwrap_or("")
 }
 
-/// Configuration for vLogin Server/Lobby (`plugins/vLogin/config.toml`).
+const WELCOME_TITLE: &str = "Welcome!";
+
 const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
-    "WELCOME!",
+    WELCOME_TITLE,
     "Authenticated automatically (Original Account)",
     "Logged in automatically via Premium",
     "✔ Logged in automatically via Original (Premium) account.",
@@ -439,9 +440,9 @@ impl ServerSharedState {
             .map(ToString::to_string)
     }
 
-    fn send_title(&self, player: *const c_void, title: &str, subtitle: &str, stay: i32) {
+    fn send_welcome_title(&self, player: *const c_void, subtitle: &str, stay: i32) {
         let locale = self.player_locale(player);
-        let t = self.i18n.tr_text(locale.as_deref(), title);
+        let t = self.i18n.tr_text(locale.as_deref(), WELCOME_TITLE);
         let s = self.i18n.tr_text(locale.as_deref(), subtitle);
         (self.host.send_title)(player, t.as_ptr(), t.len(), s.as_ptr(), s.len(), stay);
     }
@@ -738,9 +739,8 @@ impl ServerSharedState {
             acc.last_login_unix = now;
             self.upsert_account(&acc);
 
-            self.send_title(
+            self.send_welcome_title(
                 player,
-                "WELCOME!",
                 "Authenticated automatically (Original Account)",
                 60,
             );
@@ -768,7 +768,7 @@ impl ServerSharedState {
                 acc.last_login_unix = now;
                 self.upsert_account(&acc);
             }
-            self.send_title(player, "WELCOME!", "Session restored automatically", 60);
+            self.send_welcome_title(player, "Session restored automatically", 60);
             self.send_msg(player, "✔ Session restored automatically.", COLOR_GREEN);
             return;
         }
@@ -783,19 +783,14 @@ impl ServerSharedState {
 
         let stay_ticks = (cfg.login_timeout_secs.max(15) * 20) as i32;
         if is_registered {
-            self.send_title(player, "WELCOME!", "Type: /login <password>", stay_ticks);
+            self.send_welcome_title(player, "Type: /login <password>", stay_ticks);
             self.send_msg(
                 player,
                 "» Please log in using: /login <your password>",
                 COLOR_YELLOW,
             );
         } else {
-            self.send_title(
-                player,
-                "WELCOME!",
-                "Type: /register <pass> <pass>",
-                stay_ticks,
-            );
+            self.send_welcome_title(player, "Type: /register <pass> <pass>", stay_ticks);
             self.send_msg(
                 player,
                 "» Welcome! Register using: /register <your password> <password confirmation>",
@@ -909,7 +904,7 @@ impl ServerSharedState {
                     last_login_unix: now_unix(),
                 });
                 self.pending.remove(&uuid);
-                self.send_title(player, "WELCOME!", "Registered successfully!", 50);
+                self.send_welcome_title(player, "Registered successfully!", 50);
                 self.send_msg(player, "✔ Registered and logged in successfully!", COLOR_GREEN);
                 true
             }
@@ -962,7 +957,7 @@ impl ServerSharedState {
                 acc.last_login_unix = now_unix();
                 self.upsert_account(&acc);
                 self.pending.remove(&uuid);
-                self.send_title(player, "WELCOME!", "Logged in successfully!", 50);
+                self.send_welcome_title(player, "Logged in successfully!", 50);
                 self.send_msg(player, "✔ Logged in successfully!", COLOR_GREEN);
                 true
             }
@@ -1359,4 +1354,36 @@ pub extern "C" fn server_plugin_init(host: ServerPluginHostApi) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn server_plugin_unload() {
     info!("vLogin [Server Mode] unloaded cleanly.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{I18nConfig, Translator, WELCOME_TITLE};
+    use std::fs;
+    use uuid::Uuid;
+
+    #[test]
+    fn welcome_uses_the_current_translation_catalog_key() {
+        let data_dir = std::env::temp_dir().join(format!("vlogin-i18n-{}", Uuid::new_v4()));
+        let config = I18nConfig {
+            auto_translate: false,
+            ..I18nConfig::default()
+        };
+        let lang_dir = data_dir.join(&config.directory);
+        let catalog = lang_dir.join("pt_br.toml");
+        fs::create_dir_all(&lang_dir).unwrap();
+        fs::write(&catalog, r#""WELCOME!" = "BEM-VINDO NOVAMENTE!""#).unwrap();
+        let translator = Translator::open(&config, &data_dir).unwrap();
+        let with_old_catalog = translator.tr_text(Some("pt-BR"), WELCOME_TITLE);
+
+        fs::write(&catalog, r#""Welcome!" = "Boas-vindas!""#).unwrap();
+        translator.reload().unwrap();
+        let with_updated_catalog = translator.tr_text(Some("pt-BR"), WELCOME_TITLE);
+
+        fs::remove_file(catalog).unwrap();
+        fs::remove_dir(lang_dir).unwrap();
+        fs::remove_dir(data_dir).unwrap();
+        assert_eq!(with_old_catalog, "Welcome!");
+        assert_eq!(with_updated_catalog, "Boas-vindas!");
+    }
 }
