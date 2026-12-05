@@ -5,8 +5,7 @@
 
 use crate::bridge::BridgeClient;
 use crate::common::{
-    ACCOUNTS_SCHEMA_SQL, AccountRecord, hash_password, is_mojang_v4_uuid, now_unix,
-    validate_password, verify_password,
+    ACCOUNTS_SCHEMA_SQL, AccountRecord, hash_password, now_unix, validate_password, verify_password,
 };
 use crate::i18n::{I18nConfig, TranslationProviderKind, Translator};
 use dashmap::DashMap;
@@ -18,12 +17,12 @@ use std::slice;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 use std::time::Duration;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 use vultrite_proxy::db::{Database, DatabaseConfig, DatabaseDriver, DbValue};
 
 /// Must match `vultrite_core::plugin::PLUGIN_API_VERSION`.
-pub const VULTRITE_SERVER_API_VERSION: u32 = 10;
+pub const VULTRITE_SERVER_API_VERSION: u32 = 11;
 
 #[unsafe(no_mangle)]
 pub static VULTRITE_API_VERSION: u32 = VULTRITE_SERVER_API_VERSION;
@@ -73,8 +72,6 @@ pub struct ServerPluginCallbacks {
             uuid_len: usize,
             ip: *const u8,
             ip_len: usize,
-            vlogin_auth: *const u8,
-            vlogin_auth_len: usize,
             online_mode: u8,
             op_level: u8,
         ),
@@ -204,7 +201,8 @@ const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     "✔ Unregistered '{player}'.",
     "✔ Changed password for '{player}'.",
     "✖ Account '{player}' not found.",
-    "✖ vLogin must also be installed on the Proxy!",
+    "✖ The vLogin account service is unavailable.",
+    "✖ This Premium account requires a verified login or a password set by an administrator.",
     "vLogin [{player}] | Premium: {premium} | Last IP: {last_ip} | Reg IP: {reg_ip}",
     "Usage: /vlogin <reload|info <player>|unregister <player>|changepassword <player> <newpass>>",
     "✖ Please authenticate first using /login or /register.",
@@ -612,27 +610,34 @@ impl ServerSharedState {
         }
     }
 
-    fn get_account(&self, username_lower: &str) -> Option<AccountRecord> {
+    fn get_account(&self, username_lower: &str) -> Result<Option<AccountRecord>, String> {
         match &self.store {
             AccountStore::ProxyBridge(client) => client.get_account(username_lower),
             AccountStore::Local(db) => {
-                let row = db
+                let Some(row) = db
                     .query_one(
                         "SELECT username, uuid, premium, password_hash, registered_ip, last_ip, last_login_unix
                          FROM accounts WHERE username_lower = ?1",
                         &[DbValue::from(username_lower)],
                     )
-                    .ok()??;
-                let uuid = Uuid::parse_str(row.get_text("uuid")?).ok()?;
-                Some(AccountRecord {
-                    username: row.get_text("username")?.to_string(),
+                    .map_err(|err| err.to_string())?
+                else {
+                    return Ok(None);
+                };
+                let text = |column| {
+                    row.get_text(column)
+                        .ok_or_else(|| format!("Invalid account field: {column}"))
+                };
+                let uuid = Uuid::parse_str(text("uuid")?).map_err(|err| err.to_string())?;
+                Ok(Some(AccountRecord {
+                    username: text("username")?.to_string(),
                     uuid,
                     premium: row.get_bool("premium").unwrap_or(false),
                     password_hash: row.get_opt_text("password_hash"),
-                    registered_ip: row.get_text("registered_ip")?.to_string(),
-                    last_ip: row.get_text("last_ip")?.to_string(),
+                    registered_ip: text("registered_ip")?.to_string(),
+                    last_ip: text("last_ip")?.to_string(),
                     last_login_unix: row.get_i64("last_login_unix").unwrap_or(0).max(0) as u64,
-                })
+                }))
             }
         }
     }
@@ -707,25 +712,24 @@ impl ServerSharedState {
         name: &str,
         uuid: Uuid,
         ip_str: &str,
-        proxy_auth: &str,
         online_mode: bool,
     ) {
-        // nLogin rule: when running behind a Proxy, vLogin MUST also be installed on the Proxy!
-        if self.proxy_mode && proxy_auth.is_empty() {
-            self.kick(player, "✖ vLogin must also be installed on the Proxy!");
-            return;
-        }
-
         let cfg = self.cfg();
         let lower = name.to_ascii_lowercase();
         let now = now_unix();
+        let existing = match self.get_account(&lower) {
+            Ok(account) => account,
+            Err(err) => {
+                warn!("vLogin account lookup failed: {err}");
+                self.kick(player, "✖ The vLogin account service is unavailable.");
+                return;
+            }
+        };
 
-        let is_premium = cfg.auto_login_premium
-            && (proxy_auth == "premium"
-                || (proxy_auth.is_empty() && (online_mode || is_mojang_v4_uuid(uuid))));
+        let is_premium = cfg.auto_login_premium && !self.proxy_mode && online_mode;
 
         if is_premium {
-            let mut acc = self.get_account(&lower).unwrap_or_else(|| AccountRecord {
+            let mut acc = existing.unwrap_or_else(|| AccountRecord {
                 username: name.to_string(),
                 uuid,
                 premium: true,
@@ -752,16 +756,21 @@ impl ServerSharedState {
             return;
         }
 
-        let existing = self.get_account(&lower);
         let is_registered = existing
             .as_ref()
             .is_some_and(|a| a.password_hash.is_some());
-        let session_valid = proxy_auth == "session"
-            || existing.as_ref().is_some_and(|a| {
-                a.password_hash.is_some()
-                    && a.last_ip == ip_str
-                    && now.saturating_sub(a.last_login_unix) <= cfg.session_timeout_secs
-            });
+        if !is_registered && existing.as_ref().is_some_and(|a| a.premium) {
+            self.kick(
+                player,
+                "✖ This Premium account requires a verified login or a password set by an administrator.",
+            );
+            return;
+        }
+        let session_valid = existing.as_ref().is_some_and(|a| {
+            a.password_hash.is_some()
+                && a.last_ip == ip_str
+                && now.saturating_sub(a.last_login_unix) <= cfg.session_timeout_secs
+        });
 
         if session_valid {
             if let Some(mut acc) = existing {
@@ -868,10 +877,11 @@ impl ServerSharedState {
                 ) {
                     return true;
                 }
-                if self
-                    .get_account(&lower)
-                    .is_some_and(|a| a.password_hash.is_some())
-                {
+                let Ok(existing) = self.get_account(&lower) else {
+                    self.send_msg(player, "✖ Internal authentication error.", COLOR_RED);
+                    return true;
+                };
+                if existing.is_some_and(|a| a.premium || a.password_hash.is_some()) {
                     self.send_msg(
                         player,
                         "✖ Account already registered! Use /login <password>.",
@@ -917,7 +927,7 @@ impl ServerSharedState {
                     self.send_msg(player, "Usage: /login <your password>", COLOR_RED);
                     return true;
                 }
-                let Some(mut acc) = self.get_account(&lower) else {
+                let Ok(Some(mut acc)) = self.get_account(&lower) else {
                     self.send_msg(
                         player,
                         "✖ Account not registered! Use: /register <your password> <password confirmation>",
@@ -983,7 +993,7 @@ impl ServerSharedState {
                 ) {
                     return true;
                 }
-                if let Some(mut acc) = self.get_account(&lower)
+                if let Ok(Some(mut acc)) = self.get_account(&lower)
                     && let Some(ref cur) = acc.password_hash
                     && verify_password(args[0], cur)
                     && let Ok(new_hash) = hash_password(args[1])
@@ -1031,7 +1041,7 @@ impl ServerSharedState {
                     self.send_msg(player, "✖ You must log in first.", COLOR_RED);
                     return true;
                 }
-                let Some(mut acc) = self.get_account(&lower) else {
+                let Ok(Some(mut acc)) = self.get_account(&lower) else {
                     self.send_msg(player, "✖ You must log in first.", COLOR_RED);
                     return true;
                 };
@@ -1115,7 +1125,7 @@ impl ServerSharedState {
                         }
                     }
                     Some("info") if args.len() >= 2 => {
-                        if let Some(acc) = self.get_account(&args[1].to_ascii_lowercase()) {
+                        if let Ok(Some(acc)) = self.get_account(&args[1].to_ascii_lowercase()) {
                             self.send_msg_args(
                                 player,
                                 "vLogin [{player}] | Premium: {premium} | Last IP: {last_ip} | Reg IP: {reg_ip}",
@@ -1138,7 +1148,7 @@ impl ServerSharedState {
                     }
                     Some("changepassword") if args.len() >= 3 => {
                         let target_lower = args[1].to_ascii_lowercase();
-                        if let Some(mut acc) = self.get_account(&target_lower) {
+                        if let Ok(Some(mut acc)) = self.get_account(&target_lower) {
                             if let Ok(new_hash) = hash_password(args[2]) {
                                 acc.password_hash = Some(new_hash);
                                 self.upsert_account(&acc);
@@ -1199,8 +1209,6 @@ extern "C" fn cb_join(
     uuid_len: usize,
     ip: *const u8,
     ip_len: usize,
-    vlogin_auth: *const u8,
-    vlogin_auth_len: usize,
     online_mode: u8,
     _op_level: u8,
 ) {
@@ -1210,9 +1218,8 @@ extern "C" fn cb_join(
     let name_s = unsafe { read_str(name, name_len) };
     let uuid_s = unsafe { read_str(uuid, uuid_len) };
     let ip_s = unsafe { read_str(ip, ip_len) };
-    let auth_s = unsafe { read_str(vlogin_auth, vlogin_auth_len) };
     if let Ok(parsed_uuid) = Uuid::parse_str(uuid_s) {
-        state.handle_join(player, name_s, parsed_uuid, ip_s, auth_s, online_mode != 0);
+        state.handle_join(player, name_s, parsed_uuid, ip_s, online_mode != 0);
     }
 }
 

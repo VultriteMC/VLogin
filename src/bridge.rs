@@ -177,12 +177,19 @@ impl BridgeClient {
         matches!(self.call(BridgeOp::Ping), Ok(BridgeResponse::Pong))
     }
 
-    pub fn get_account(&self, username_lower: &str) -> Option<AccountRecord> {
+    pub fn get_account(&self, username_lower: &str) -> Result<Option<AccountRecord>, String> {
         match self.call(BridgeOp::GetAccount {
             username_lower: username_lower.to_string(),
-        }) {
-            Ok(BridgeResponse::Account { account }) => account.and_then(WireAccount::into_record),
-            _ => None,
+        })? {
+            BridgeResponse::Account { account } => account
+                .map(|account| {
+                    account
+                        .into_record()
+                        .ok_or_else(|| "Invalid account UUID".to_string())
+                })
+                .transpose(),
+            BridgeResponse::Error { message } => Err(message),
+            _ => Err("Unexpected response from vLogin Proxy bridge".to_string()),
         }
     }
 

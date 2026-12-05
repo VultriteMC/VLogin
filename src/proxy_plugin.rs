@@ -9,8 +9,7 @@
 
 use crate::bridge::{BridgeOp, BridgeResponse, WireAccount, spawn_bridge_server};
 use crate::common::{
-    ACCOUNTS_SCHEMA_SQL, AccountRecord, AuthDecision, hash_password, is_mojang_v4_uuid,
-    is_valid_nickname, now_unix,
+    ACCOUNTS_SCHEMA_SQL, AccountRecord, AuthDecision, hash_password, is_valid_nickname, now_unix,
 };
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -223,7 +222,6 @@ pub struct ProxyVLoginConfig {
     pub bridge_enabled: bool,
     pub bridge_bind: String,
     pub bridge_secret: String,
-    pub auto_login_premium: bool,
     pub session_timeout_secs: u64,
     pub max_accounts_per_ip: usize,
     pub max_failed_attempts: u32,
@@ -245,7 +243,6 @@ impl Default for ProxyVLoginConfig {
             bridge_enabled: true,
             bridge_bind: "127.0.0.1:25578".to_string(),
             bridge_secret: "vlogin-local-bridge-secret".to_string(),
-            auto_login_premium: true,
             session_timeout_secs: 300,
             max_accounts_per_ip: 3,
             max_failed_attempts: 5,
@@ -319,25 +316,32 @@ impl ProxySharedState {
         }
     }
 
-    fn get_account(&self, username_lower: &str) -> Option<AccountRecord> {
-        let row = self
+    fn get_account(&self, username_lower: &str) -> Result<Option<AccountRecord>, String> {
+        let Some(row) = self
             .db
             .query_one(
                 "SELECT username, uuid, premium, password_hash, registered_ip, last_ip, last_login_unix
                  FROM accounts WHERE username_lower = ?1",
                 &[DbValue::from(username_lower)],
             )
-            .ok()??;
-        let uuid = Uuid::parse_str(row.get_text("uuid")?).ok()?;
-        Some(AccountRecord {
-            username: row.get_text("username")?.to_string(),
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(None);
+        };
+        let text = |column| {
+            row.get_text(column)
+                .ok_or_else(|| format!("Invalid account field: {column}"))
+        };
+        let uuid = Uuid::parse_str(text("uuid")?).map_err(|err| err.to_string())?;
+        Ok(Some(AccountRecord {
+            username: text("username")?.to_string(),
             uuid,
             premium: row.get_i64("premium").unwrap_or(0) != 0,
             password_hash: row.get_text("password_hash").map(ToString::to_string),
             registered_ip: row.get_text("registered_ip").unwrap_or("").to_string(),
             last_ip: row.get_text("last_ip").unwrap_or("").to_string(),
             last_login_unix: row.get_i64("last_login_unix").unwrap_or(0).max(0) as u64,
-        })
+        }))
     }
 
     fn upsert_account(&self, acc: &AccountRecord) {
@@ -418,8 +422,11 @@ impl ProxySharedState {
     fn handle_bridge_op(&self, op: BridgeOp) -> BridgeResponse {
         match op {
             BridgeOp::Ping => BridgeResponse::Pong,
-            BridgeOp::GetAccount { username_lower } => BridgeResponse::Account {
-                account: self.get_account(&username_lower).map(|a| WireAccount::from(&a)),
+            BridgeOp::GetAccount { username_lower } => match self.get_account(&username_lower) {
+                Ok(account) => BridgeResponse::Account {
+                    account: account.as_ref().map(WireAccount::from),
+                },
+                Err(message) => BridgeResponse::Error { message },
             },
             BridgeOp::UpsertAccount { account } => {
                 if let Some(rec) = account.into_record() {
@@ -485,7 +492,7 @@ impl ProxySharedState {
                         );
                     }
                     Some("info") if args.len() >= 2 => {
-                        if let Some(acc) = self.get_account(&args[1].to_ascii_lowercase()) {
+                        if let Ok(Some(acc)) = self.get_account(&args[1].to_ascii_lowercase()) {
                             host_log(
                                 host,
                                 0,
@@ -507,7 +514,7 @@ impl ProxySharedState {
                     }
                     Some("changepassword") if args.len() >= 3 => {
                         let lower = args[1].to_ascii_lowercase();
-                        if let Some(mut acc) = self.get_account(&lower) {
+                        if let Ok(Some(mut acc)) = self.get_account(&lower) {
                             match hash_password(args[2]) {
                                 Ok(new_hash) => {
                                     acc.password_hash = Some(new_hash);
@@ -559,9 +566,11 @@ impl ProxySharedState {
 
         let lower = ev.username.to_ascii_lowercase();
         let ip_str = ev.peer_ip.to_string();
-        let client_is_premium = cfg.auto_login_premium && is_mojang_v4_uuid(ev.uuid);
-
-        let decision = if let Some(mut existing) = self.get_account(&lower) {
+        let Ok(existing) = self.get_account(&lower) else {
+            ev.cancel("§cThe vLogin account service is unavailable.");
+            return;
+        };
+        let decision = if let Some(existing) = existing {
             if existing.username != ev.username {
                 ev.cancel(format!(
                     "§cUse the exact capitalization of your account: §e{}",
@@ -569,36 +578,14 @@ impl ProxySharedState {
                 ));
                 return;
             }
-            if existing.premium && !client_is_premium {
-                ev.cancel("§cThis nickname belongs to an original (Premium) Minecraft account.");
-                return;
-            }
-            if existing.premium && client_is_premium {
-                existing.last_ip = ip_str;
-                existing.last_login_unix = now;
-                self.upsert_account(&existing);
-                AuthDecision::Premium
-            } else if existing.password_hash.is_some()
+            if existing.password_hash.is_some()
                 && existing.last_ip == ip_str
                 && now.saturating_sub(existing.last_login_unix) <= cfg.session_timeout_secs
             {
-                existing.last_login_unix = now;
-                self.upsert_account(&existing);
                 AuthDecision::Session
             } else {
                 AuthDecision::Required
             }
-        } else if client_is_premium {
-            self.upsert_account(&AccountRecord {
-                username: ev.username.clone(),
-                uuid: ev.uuid,
-                premium: true,
-                password_hash: None,
-                registered_ip: ip_str.clone(),
-                last_ip: ip_str,
-                last_login_unix: now,
-            });
-            AuthDecision::Premium
         } else {
             let count_for_ip = self.count_offline_accounts_for_ip(&ip_str);
             if cfg.max_accounts_per_ip > 0 && count_for_ip >= cfg.max_accounts_per_ip {
@@ -679,8 +666,7 @@ impl ProxyPlugin for VLoginProxyPlugin {
 
         info!(
             db_driver = driver,
-            auto_login_premium = state.cfg().auto_login_premium,
-            "vLogin [Proxy Mode] loaded (central DB + Argon2id + Auto-Login)"
+            "vLogin [Proxy Mode] loaded (central DB + Argon2id)"
         );
         Ok(())
     }

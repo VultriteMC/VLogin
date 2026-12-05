@@ -26,6 +26,7 @@ mod tests {
     use std::sync::Arc;
     use uuid::Uuid;
     use vultrite_proxy::config::ProxyConfig;
+    use vultrite_proxy::db::{Database, DatabaseConfig};
     use vultrite_proxy::plugin::events::PreLoginEvent;
     use vultrite_proxy::plugin::{PluginManager, PluginMetadata};
 
@@ -43,7 +44,7 @@ mod tests {
     }
 
     #[test]
-    fn universal_plugin_proxy_sqlite_persistence_and_anti_hijack() {
+    fn proxy_requires_authentication_for_new_accounts_and_preserves_name_casing() {
         let dir = std::env::temp_dir().join(format!("vlogin-universal-{}", Uuid::new_v4()));
         let cfg = Arc::new(ProxyConfig::default());
 
@@ -70,11 +71,24 @@ mod tests {
             assert!(ev1
                 .forwarding_properties
                 .iter()
-                .any(|(k, v, _)| k == "vlogin_auth" && v == "premium"));
+                .any(|(k, v, _)| k == "vlogin_auth" && v == "required"));
             pm.unload_all();
         }
 
-        assert!(dir.join("vLogin").join("accounts.db").exists());
+        let data_dir = dir.join("vLogin");
+        assert!(data_dir.join("accounts.db").exists());
+        {
+            let config = DatabaseConfig {
+                sqlite_path: "accounts.db".to_string(),
+                ..DatabaseConfig::default()
+            };
+            let db = Database::connect(&config, &data_dir).unwrap();
+            db.execute_batch(
+                "INSERT INTO accounts (username_lower, username, uuid, premium, registered_ip, last_ip, last_login_unix)
+                 VALUES ('notch', 'Notch', '00000000-0000-0000-0000-000000000000', 1, '', '', 0)",
+            )
+            .unwrap();
+        }
 
         {
             let pm = PluginManager::new(cfg, &dir);
@@ -85,8 +99,8 @@ mod tests {
             .expect("register vLogin proxy after restart");
 
             let mut ev2 = PreLoginEvent {
-                username: "Notch".to_string(),
-                uuid: offline_uuid("Notch"),
+                username: "notch".to_string(),
+                uuid: offline_uuid("notch"),
                 peer_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
                 protocol_version: 770,
                 server_address: "localhost".to_string(),

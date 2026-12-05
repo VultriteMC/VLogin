@@ -5,12 +5,13 @@ Universal single-binary authentication plugin for **Vultrite Server** and **Vult
 ## Features
 
 - **Universal Single Binary**: Drop the exact same `vlogin.dll` / `libvlogin.so` / `libvlogin.dylib` into `Vultrite/plugins/` and/or `Vultrite-Proxy/plugins/`.
+- **Server Compatibility**: Requires Vultrite Server native plugin ABI 11.
 - **nLogin-style Dual Mode**:
   - **Standalone Mode** (no proxy): stores accounts locally in SQLite WAL (`plugins/data/vLogin/accounts.db`).
   - **Proxy Mode** (behind Vultrite Proxy): centralizes `accounts.db` on the Proxy via an authenticated local TCP JSON bridge (`127.0.0.1:25578`) and enforces that `vLogin` is also installed on the Proxy.
 - **Argon2id + SQLite WAL**: Memory-hard password hashing with per-user CSPRNG salts and pluggable SQLite database backend.
 - **Original (Premium) & Cracked Support**:
-  - Automatic login for Original Minecraft accounts (Mojang UUID v4).
+  - Automatic Premium login is available on standalone servers in online mode. With ABI 11, a backend behind the proxy uses passwords and saved sessions. A previously registered Premium account without a password needs an administrator to set one before it can log in through the proxy.
   - `/premium <password>` lets cracked players who bought Minecraft with the same nickname migrate safely (verified against the official Mojang API + password check).
   - Session persistence, anti-hijack, anti-case-spoofing, IP registration limits, brute-force lockout, movement freeze, and chat/command lock until authenticated.
 - **Automatic 59-Language Translation (`i18n`) on Server**:
