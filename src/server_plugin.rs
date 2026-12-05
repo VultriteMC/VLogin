@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 use vultrite_proxy::db::{Database, DatabaseConfig, DatabaseDriver, DbValue};
@@ -154,35 +154,48 @@ unsafe fn read_str<'a>(ptr: *const u8, len: usize) -> &'a str {
 
 const WELCOME_TITLE: &str = "Welcome!";
 const CHOOSE_ACCOUNT_TITLE: &str = "Choose your account type";
-const CHOOSE_ACCOUNT_PROMPT: &str = "» Original account: {original} | Cracked account: {cracked}";
-const CRACKED_LABEL: &str = "CRACKED";
-const ORIGINAL_LABEL: &str = "ORIGINAL";
+const ORIGINAL_QUESTION: &str = "Are you playing with an Original Minecraft account?";
+const ORIGINAL_RECONNECT_PROMPT: &str =
+    "Once your Original account is registered, reconnect to continue.";
+const ORIGINAL_RECONNECT: &str =
+    "✔ Original account registered. Reconnect to sign in automatically.";
+const CHOOSE_ACCOUNT_PROMPT: &str = "Yes: {original} | No: {cracked}";
+const AUTH_COUNTDOWN: &str = "You have {seconds} seconds to authenticate.";
+const AUTH_COUNTDOWN_LAST_SECOND: &str = "You have 1 second to authenticate.";
 const REGISTER_CRACKED_PROMPT: &str =
     "» Register a Cracked account using: {register} <your password> <password confirmation>";
 const ORIGINAL_UNAVAILABLE: &str =
     "✖ Original login requires a server that verifies your account.";
+const ORIGINAL_REGISTERED: &str = "» This account is already registered as Original on this server.";
+const ORIGINAL_AUTO_LOGIN: &str =
+    "✔ This account is already registered as Original. You have been logged in automatically.";
 const ORIGINAL_IDENTITY_REQUIRED: &str =
-    "✖ Reconnect with a verified login to use this Original account's identity.";
+    "✖ This account is already registered as Original. Reconnect with a verified login.";
 const CRACKED_NAME_RESERVED: &str =
     "✖ This name is already registered as Original on this server. Reconnect with another name to register as Cracked.";
 
 const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     WELCOME_TITLE,
     CHOOSE_ACCOUNT_TITLE,
+    ORIGINAL_QUESTION,
+    ORIGINAL_RECONNECT_PROMPT,
+    ORIGINAL_RECONNECT,
     CHOOSE_ACCOUNT_PROMPT,
-    CRACKED_LABEL,
-    ORIGINAL_LABEL,
+    "Yes",
+    "No",
+    AUTH_COUNTDOWN,
+    AUTH_COUNTDOWN_LAST_SECOND,
     REGISTER_CRACKED_PROMPT,
     ORIGINAL_UNAVAILABLE,
+    ORIGINAL_REGISTERED,
+    ORIGINAL_AUTO_LOGIN,
     ORIGINAL_IDENTITY_REQUIRED,
     CRACKED_NAME_RESERVED,
     "Usage: /cracked",
     "✖ Only new accounts can choose an account type.",
-    "✔ Original account registered and logged in successfully!",
     "✖ This account was already registered. Please reconnect to sign in.",
     "Authenticated automatically (Original Account)",
     "Logged in automatically via Premium",
-    "✔ Logged in automatically via Original (Premium) account.",
     "Session restored automatically",
     "✔ Session restored automatically.",
     "Type: /login <password>",
@@ -358,6 +371,7 @@ enum AuthStep {
 }
 
 struct PendingAuth {
+    attempt: Uuid,
     step: AuthStep,
     original_available: bool,
     failed_attempts: u32,
@@ -377,6 +391,9 @@ struct ServerSharedState {
 static SERVER_STATE: OnceLock<Arc<ServerSharedState>> = OnceLock::new();
 type SendJavaChatComponentFn = extern "C" fn(*const c_void, *const u8, usize) -> u8;
 static SEND_JAVA_CHAT_COMPONENT: OnceLock<SendJavaChatComponentFn> = OnceLock::new();
+type SendActionBarFn =
+    extern "C" fn(*const c_void, usize, *const u8, usize, *const u8, usize, u8);
+static SEND_ACTION_BAR: OnceLock<SendActionBarFn> = OnceLock::new();
 type ConsoleCommandFn = extern "C" fn(*const u8, usize) -> u8;
 type RegisterConsoleCommandFn = extern "C" fn(
     *const c_void,
@@ -780,21 +797,23 @@ impl ServerSharedState {
         if let Some(send_component) = SEND_JAVA_CHAT_COMPONENT.get() {
             let locale = self.player_locale(player);
             let locale = locale.as_deref();
-            let choice = |label, command, color| {
+            let choice = |label, mark, command, color| {
                 serde_json::json!({
-                    "text": format!("[{}]", self.i18n.tr_text(locale, label)),
+                    "text": format!("[{mark} {}]", self.i18n.tr_text(locale, label)),
                     "color": color,
                     "bold": true,
-                    "underlined": true,
                     "click_event": { "action": "run_command", "command": command }
                 })
             };
             let component = serde_json::json!({
-                "text": format!("» {}  ", self.i18n.tr_text(locale, CHOOSE_ACCOUNT_TITLE)),
+                "text": format!("{}\n", self.i18n.tr_text(locale, ORIGINAL_QUESTION)),
+                "color": "gold",
                 "extra": [
-                    choice(CRACKED_LABEL, "/cracked", "green"),
-                    { "text": "  " },
-                    choice(ORIGINAL_LABEL, "/original", "aqua")
+                    { "text": "! ", "color": "red" },
+                    { "text": format!("{}\n", self.i18n.tr_text(locale, ORIGINAL_RECONNECT_PROMPT)), "color": "yellow" },
+                    choice("Yes", "✔", "/original", "green"),
+                    { "text": "    " },
+                    choice("No", "✖", "/cracked", "red")
                 ]
             })
             .to_string();
@@ -802,6 +821,8 @@ impl ServerSharedState {
                 return;
             }
         }
+        self.send_msg(player, ORIGINAL_QUESTION, COLOR_YELLOW);
+        self.send_msg(player, ORIGINAL_RECONNECT_PROMPT, COLOR_YELLOW);
         self.send_msg_args(
             player,
             CHOOSE_ACCOUNT_PROMPT,
@@ -837,13 +858,13 @@ impl ServerSharedState {
         match result {
             Ok(true) => {
                 self.pending.remove(&account.uuid);
-                self.send_welcome_title(player, "Registered successfully!", 50);
-                let message = if account.premium {
-                    "✔ Original account registered and logged in successfully!"
+                self.send_action_bar(player as usize, &account.uuid.to_string(), "");
+                if account.premium {
+                    self.kick(player, ORIGINAL_RECONNECT);
                 } else {
-                    "✔ Registered and logged in successfully!"
-                };
-                self.send_msg(player, message, COLOR_GREEN);
+                    self.send_welcome_title(player, "Registered successfully!", 50);
+                    self.send_msg(player, "✔ Registered and logged in successfully!", COLOR_GREEN);
+                }
             }
             Ok(false) => self.send_msg(
                 player,
@@ -854,6 +875,20 @@ impl ServerSharedState {
                 warn!("vLogin account registration failed: {err}");
                 self.send_msg(player, "✖ Internal authentication error.", COLOR_RED);
             }
+        }
+    }
+
+    fn send_action_bar(&self, player_address: usize, uuid: &str, message: &str) {
+        if let Some(send) = SEND_ACTION_BAR.get() {
+            send(
+                self.host.ctx,
+                player_address,
+                uuid.as_ptr(),
+                uuid.len(),
+                message.as_ptr(),
+                message.len(),
+                COLOR_RED,
+            );
         }
     }
 
@@ -894,11 +929,7 @@ impl ServerSharedState {
                 "Authenticated automatically (Original Account)",
                 60,
             );
-            self.send_msg(
-                player,
-                "✔ Logged in automatically via Original (Premium) account.",
-                COLOR_GREEN,
-            );
+            self.send_msg(player, ORIGINAL_AUTO_LOGIN, COLOR_GREEN);
             return;
         }
 
@@ -909,6 +940,9 @@ impl ServerSharedState {
         if !identity_verified && reserved_original.is_some_and(|account| account.uuid == uuid) {
             self.kick(player, ORIGINAL_IDENTITY_REQUIRED);
             return;
+        }
+        if existing.as_ref().is_some_and(|account| account.premium) {
+            self.send_msg(player, ORIGINAL_REGISTERED, COLOR_YELLOW);
         }
         let session_valid = existing.as_ref().is_some_and(|a| {
             a.can_restore_password_session(uuid, ip_str, now, cfg.session_timeout_secs)
@@ -931,16 +965,24 @@ impl ServerSharedState {
         } else {
             AuthStep::ChooseAccount
         };
+        let attempt = Uuid::new_v4();
+        let started = Instant::now();
+        let timeout_secs = cfg.login_timeout_secs.max(15);
         self.pending.insert(
             uuid,
             PendingAuth {
+                attempt,
                 step,
                 original_available: original_available && step == AuthStep::ChooseAccount,
                 failed_attempts: 0,
             },
         );
 
-        let stay_ticks = (cfg.login_timeout_secs.max(15) * 20) as i32;
+        let stay_ticks = if SEND_ACTION_BAR.get().is_some() {
+            50
+        } else {
+            timeout_secs.saturating_mul(20).min(i32::MAX as u64) as i32
+        };
         let subtitle = if is_registered {
             "Type: /login <password>"
         } else {
@@ -950,26 +992,63 @@ impl ServerSharedState {
         self.send_auth_prompt(player, step);
 
         let state = Arc::downgrade(self);
-        let timeout_secs = cfg.login_timeout_secs.max(15);
         let player_locale = self.player_locale(player);
+        let player_address = player as usize;
         thread::spawn(move || {
-            thread::sleep(Duration::from_secs(timeout_secs));
-            let Some(state) = state.upgrade() else {
-                return;
-            };
-            if state.pending.remove(&uuid).is_some() {
-                let uuid_s = uuid.to_string();
-                let msg = state.i18n.tr_text(
-                    player_locale.as_deref(),
-                    "Authentication timed out! Please reconnect.",
-                );
-                (state.host.kick_player_by_uuid)(
-                    state.host.ctx,
-                    uuid_s.as_ptr(),
-                    uuid_s.len(),
-                    msg.as_ptr(),
-                    msg.len(),
-                );
+            let uuid_s = uuid.to_string();
+            let action_bar_available = SEND_ACTION_BAR.get().is_some();
+            loop {
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                if !state
+                    .pending
+                    .get(&uuid)
+                    .is_some_and(|auth| auth.attempt == attempt)
+                {
+                    return;
+                }
+                let remaining = timeout_secs.saturating_sub(started.elapsed().as_secs());
+                if remaining == 0 {
+                    let msg = state.i18n.tr_text(
+                        player_locale.as_deref(),
+                        "Authentication timed out! Please reconnect.",
+                    );
+                    if state
+                        .pending
+                        .remove_if(&uuid, |_, auth| auth.attempt == attempt)
+                        .is_some()
+                    {
+                        (state.host.kick_player_by_uuid)(
+                            state.host.ctx,
+                            uuid_s.as_ptr(),
+                            uuid_s.len(),
+                            msg.as_ptr(),
+                            msg.len(),
+                        );
+                    }
+                    return;
+                }
+                if action_bar_available {
+                    let msg = if remaining == 1 {
+                        state.i18n.tr_text(player_locale.as_deref(), AUTH_COUNTDOWN_LAST_SECOND)
+                    } else {
+                        state.i18n.tr_text_args(
+                            player_locale.as_deref(),
+                            AUTH_COUNTDOWN,
+                            &[("seconds", &remaining.to_string())],
+                        )
+                    };
+                    let Some(auth) = state.pending.get(&uuid).filter(|auth| auth.attempt == attempt)
+                    else {
+                        return;
+                    };
+                    state.send_action_bar(player_address, &uuid_s, &msg);
+                    drop(auth);
+                }
+                drop(state);
+                let sleep_secs = if action_bar_available { 1 } else { remaining };
+                thread::sleep(Duration::from_secs(sleep_secs));
             }
         });
     }
@@ -1135,6 +1214,7 @@ impl ServerSharedState {
                 acc.last_login_unix = now_unix();
                 self.upsert_account(&acc);
                 self.pending.remove(&uuid);
+                self.send_action_bar(player as usize, &uuid.to_string(), "");
                 self.send_welcome_title(player, "Logged in successfully!", 50);
                 self.send_msg(player, "✔ Logged in successfully!", COLOR_GREEN);
                 true
@@ -1194,6 +1274,8 @@ impl ServerSharedState {
                 if let Some((step, original_available)) = pending {
                     if step == AuthStep::Login || !args.is_empty() {
                         self.send_auth_prompt(player, step);
+                    } else if step == AuthStep::ChooseWithReservedName {
+                        self.send_msg(player, ORIGINAL_IDENTITY_REQUIRED, COLOR_RED);
                     } else if original_available {
                         self.register_account(player, &AccountRecord {
                             username: name.to_string(),
@@ -1439,6 +1521,11 @@ extern "C" fn cb_command(
 #[unsafe(no_mangle)]
 pub extern "C" fn server_plugin_init_chat_api_v1(send_component: SendJavaChatComponentFn) {
     let _ = SEND_JAVA_CHAT_COMPONENT.set(send_component);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn server_plugin_init_action_bar_api_v1(send_action_bar: SendActionBarFn) {
+    let _ = SEND_ACTION_BAR.set(send_action_bar);
 }
 
 #[unsafe(no_mangle)]

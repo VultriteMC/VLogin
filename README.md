@@ -11,12 +11,13 @@ Universal single-binary authentication plugin for **Vultrite Server** and **Vult
   - **Proxy Mode** (behind Vultrite Proxy): centralizes `accounts.db` on the Proxy via an authenticated local TCP JSON bridge (`127.0.0.1:25578`) and enforces that `vLogin` is also installed on the Proxy.
 - **Argon2id + SQLite WAL**: Memory-hard password hashing with per-user CSPRNG salts and pluggable SQLite database backend.
 - **Original (Premium) & Cracked Support**:
-  - On their first join, Java players click **Cracked** or **Original** in chat on Vultrite builds that provide the native chat extension. Other clients and older Vultrite builds use `/original` or `/cracked`. Original registration requires a standalone server that verifies the player's identity in online mode, with `auto_login_premium` enabled. Cracked registration uses `/register` to set a password.
+  - On their first join, Java players answer **Yes** or **No** to the Original account question in chat on Vultrite builds that provide the native chat extension. Other clients and older Vultrite builds use `/original` or `/cracked`. Original registration requires a standalone server that verifies the player's identity in online mode, with `auto_login_premium` enabled. Once registered as Original, reconnect to sign in. Cracked registration uses `/register` to set a password.
   - Existing accounts keep their registered account type. With ABI 11, a backend behind the proxy uses passwords and saved sessions. Update vLogin on both the proxy and the backend when deploying this version. A previously registered Premium account without a password needs an administrator to set one before it can log in through the proxy.
   - The first registration on this server determines the account type for a name. A Cracked player can register a name that exists on Mojang if it is free here. An Original client joining later under a name registered as Cracked uses the existing password login. Saved password sessions require the same UUID and IP.
   - If a different identity joins with a name already registered as Original on this server, vLogin offers the account choices and asks for a different name when the player selects Cracked.
   - `/premium <password>` lets cracked players who bought Minecraft with the same nickname migrate safely (verified against the official Mojang API + password check).
   - Session persistence, anti-hijack, anti-case-spoofing, IP registration limits, brute-force lockout, movement freeze, and chat/command lock until authenticated.
+  - Vultrite builds with the native action-bar extension display the remaining authentication time above the hotbar.
 - **Automatic 59-Language Translation (`i18n`) on Server**:
   - Pre-generates all 59 Minecraft language files during startup (PaperMC-style) so runtime lookups take **0ms**.
   - Detects each player's Minecraft client locale automatically and supports translated slash commands.

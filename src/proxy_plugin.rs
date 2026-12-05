@@ -588,10 +588,12 @@ impl ProxySharedState {
         };
         let decision = if let Some(existing) = existing {
             if existing.username != ev.username {
-                ev.cancel(format!(
-                    "§cUse the exact capitalization of your account: §e{}",
-                    existing.username
-                ));
+                let message = if existing.premium {
+                    "§cThis account is already registered as Original. Use the exact capitalization:"
+                } else {
+                    "§cUse the exact capitalization of your account:"
+                };
+                ev.cancel(format!("{message} §e{}", existing.username));
                 return;
             }
             if existing.can_restore_password_session(ev.uuid, &ip_str, now, cfg.session_timeout_secs) {
