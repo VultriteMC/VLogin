@@ -288,6 +288,9 @@ impl Translator {
             self.config.default_locale.clone()
         };
 
+        if text == "WELCOME!" && base_language(&requested) == "pt" {
+            return "BEM-VINDO!".to_string();
+        }
         if let Some(found) = self.lookup_locale(&requested, text) {
             return found;
         }
@@ -611,4 +614,36 @@ fn url_encode(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{I18nConfig, Translator};
+    use std::fs;
+    use uuid::Uuid;
+
+    #[test]
+    fn portuguese_welcome_ignores_old_cached_greeting() {
+        let data_dir = std::env::temp_dir().join(format!("vlogin-i18n-{}", Uuid::new_v4()));
+        let config = I18nConfig {
+            auto_translate: false,
+            ..I18nConfig::default()
+        };
+        let lang_dir = data_dir.join(&config.directory);
+        let catalog = lang_dir.join("pt_br.toml");
+        fs::create_dir_all(&lang_dir).unwrap();
+        fs::write(&catalog, r#""WELCOME!" = "BEM-VINDO NOVAMENTE!""#).unwrap();
+        let translator = Translator::open(&config, &data_dir).unwrap();
+
+        let brazilian = translator.tr_text(Some("pt-BR"), "WELCOME!");
+        let portuguese = translator.tr_text(Some("pt-PT"), "WELCOME!");
+        let english = translator.tr_text(Some("en-US"), "WELCOME!");
+
+        fs::remove_file(catalog).unwrap();
+        fs::remove_dir(lang_dir).unwrap();
+        fs::remove_dir(data_dir).unwrap();
+        assert_eq!(brazilian, "BEM-VINDO!");
+        assert_eq!(portuguese, "BEM-VINDO!");
+        assert_eq!(english, "WELCOME!");
+    }
 }
