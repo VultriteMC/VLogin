@@ -139,6 +139,7 @@ pub struct ServerPluginHostApi {
 unsafe impl Send for ServerPluginHostApi {}
 unsafe impl Sync for ServerPluginHostApi {}
 
+const COLOR_WHITE: u8 = 0;
 const COLOR_GREEN: u8 = 1;
 const COLOR_RED: u8 = 2;
 const COLOR_YELLOW: u8 = 3;
@@ -162,8 +163,7 @@ const ORIGINAL_RECONNECT: &str =
 const CHOOSE_ACCOUNT_PROMPT: &str = "Yes: {original} | No: {cracked}";
 const AUTH_COUNTDOWN: &str = "You have {seconds} seconds to authenticate.";
 const AUTH_COUNTDOWN_LAST_SECOND: &str = "You have 1 second to authenticate.";
-const REGISTER_CRACKED_PROMPT: &str =
-    "» Register a Cracked account using: {register} <your password> <password confirmation>";
+const REGISTER_PROMPT: &str = "Please register using";
 const ORIGINAL_UNAVAILABLE: &str =
     "✖ Original login requires a server that verifies your account.";
 const ORIGINAL_REGISTERED: &str = "» This account is already registered as Original on this server.";
@@ -185,7 +185,8 @@ const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     "No",
     AUTH_COUNTDOWN,
     AUTH_COUNTDOWN_LAST_SECOND,
-    REGISTER_CRACKED_PROMPT,
+    REGISTER_PROMPT,
+    "password",
     ORIGINAL_UNAVAILABLE,
     ORIGINAL_REGISTERED,
     ORIGINAL_AUTO_LOGIN,
@@ -836,18 +837,34 @@ impl ServerSharedState {
             AuthStep::ChooseAccount | AuthStep::ChooseWithReservedName => {
                 self.send_account_choices(player);
             }
-            AuthStep::RegisterCracked => self.send_msg_args(
-                player,
-                REGISTER_CRACKED_PROMPT,
-                &[("register", "/register")],
-                COLOR_YELLOW,
-            ),
+            AuthStep::RegisterCracked => self.send_registration_prompt(player),
             AuthStep::Login => self.send_msg(
                 player,
                 "» Please log in using: /login <your password>",
                 COLOR_YELLOW,
             ),
         }
+    }
+
+    fn send_registration_prompt(&self, player: *const c_void) {
+        let locale = self.player_locale(player);
+        let locale = locale.as_deref();
+        let prompt = self.i18n.tr_text(locale, REGISTER_PROMPT);
+        let password = self.i18n.tr_text(locale, "password");
+        let command = format!("/register <{password}> <{password}>");
+        if let Some(send_component) = SEND_JAVA_CHAT_COMPONENT.get() {
+            let component = serde_json::json!({
+                "text": format!("{prompt} "),
+                "color": "white",
+                "extra": [{"text": command, "color": "gold"}]
+            })
+            .to_string();
+            if send_component(player, component.as_ptr(), component.len()) != 0 {
+                return;
+            }
+        }
+        let message = format!("{prompt} {command}");
+        (self.host.send_message)(player, message.as_ptr(), message.len(), COLOR_WHITE);
     }
 
     fn register_account(&self, player: *const c_void, account: &AccountRecord) {
@@ -1090,11 +1107,6 @@ impl ServerSharedState {
                 {
                     auth.step = AuthStep::RegisterCracked;
                     drop(auth);
-                    self.send_welcome_title(
-                        player,
-                        "Type: /register <your password> <password confirmation>",
-                        60,
-                    );
                     self.send_auth_prompt(player, AuthStep::RegisterCracked);
                 } else {
                     self.send_msg(player, "✖ Only new accounts can choose an account type.", COLOR_RED);
@@ -1115,11 +1127,7 @@ impl ServerSharedState {
                     return true;
                 }
                 if args.len() != 2 {
-                    self.send_msg(
-                        player,
-                        "Usage: /register <your password> <password confirmation>",
-                        COLOR_RED,
-                    );
+                    self.send_registration_prompt(player);
                     return true;
                 }
                 if args[0] != args[1] {
