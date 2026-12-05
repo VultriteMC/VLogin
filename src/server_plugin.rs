@@ -164,7 +164,6 @@ const CHOOSE_ACCOUNT_PROMPT: &str = "Yes: {original} | No: {cracked}";
 const AUTH_COUNTDOWN: &str = "You have {seconds} seconds to authenticate.";
 const AUTH_COUNTDOWN_LAST_SECOND: &str = "You have 1 second to authenticate.";
 const REGISTER_PROMPT: &str = "Please register using";
-const REGISTER_TITLE_PROMPT: &str = "Register using";
 const ORIGINAL_UNAVAILABLE: &str =
     "✖ Original login requires a server that verifies your account.";
 const ORIGINAL_REGISTERED: &str = "» This account is already registered as Original on this server.";
@@ -187,9 +186,7 @@ const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     AUTH_COUNTDOWN,
     AUTH_COUNTDOWN_LAST_SECOND,
     REGISTER_PROMPT,
-    REGISTER_TITLE_PROMPT,
     "password",
-    "repeat password",
     ORIGINAL_UNAVAILABLE,
     ORIGINAL_REGISTERED,
     ORIGINAL_AUTO_LOGIN,
@@ -207,6 +204,8 @@ const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     "Type: /register <your password> <password confirmation>",
     "✔ You are already authenticated!",
     "Usage: /register <your password> <password confirmation>",
+    "✖ Repeat your password to confirm it.",
+    "✖ Enter only your password and its confirmation.",
     "✖ Passwords do not match!",
     "✖ Password too short! Minimum {min} characters.",
     "✖ Password too long! Maximum {max} characters.",
@@ -856,8 +855,7 @@ impl ServerSharedState {
         let locale = self.player_locale(player);
         let locale = locale.as_deref();
         let prompt = self.i18n.tr_text(locale, REGISTER_PROMPT);
-        let password = self.i18n.tr_text(locale, "password");
-        let command = format!("/register <{password}> <{password}>");
+        let command = self.registration_command(locale);
         if let Some(send_component) = SEND_JAVA_CHAT_COMPONENT.get() {
             let component = serde_json::json!({
                 "text": format!("{prompt} "),
@@ -873,26 +871,23 @@ impl ServerSharedState {
         (self.host.send_message)(player, message.as_ptr(), message.len(), COLOR_WHITE);
     }
 
+    fn registration_command(&self, locale: Option<&str>) -> String {
+        let password = self.i18n.tr_text(locale, "password");
+        format!("/register <{password}> <{password}>")
+    }
+
     fn send_registration_title(&self, player: *const c_void) {
         let locale = self.player_locale(player);
         let locale = locale.as_deref();
         let welcome = self.i18n.tr_text(locale, WELCOME_TITLE);
-        let prompt = self.i18n.tr_text(locale, REGISTER_TITLE_PROMPT);
-        let password = self.i18n.tr_text(locale, "password");
-        let repeat_password = self.i18n.tr_text(locale, "repeat password");
-        let command = format!("/register <{password}> <{repeat_password}>");
+        let command = self.registration_command(locale);
         let stay_ticks = 80;
         if let Some(send) = SEND_TITLE_COMPONENTS.get() {
             let title = serde_json::json!({
                 "text": welcome, "color": "green", "bold": true
             })
             .to_string();
-            let subtitle = serde_json::json!({
-                "text": format!("{prompt} "),
-                "color": "green",
-                "extra": [{"text": command, "color": "gold"}]
-            })
-            .to_string();
+            let subtitle = serde_json::json!({"text": command, "color": "gold"}).to_string();
             if send(
                 player,
                 title.as_ptr(),
@@ -905,13 +900,12 @@ impl ServerSharedState {
                 return;
             }
         }
-        let subtitle = format!("{prompt} {command}");
         (self.host.send_title)(
             player,
             welcome.as_ptr(),
             welcome.len(),
-            subtitle.as_ptr(),
-            subtitle.len(),
+            command.as_ptr(),
+            command.len(),
             stay_ticks,
         );
     }
@@ -1176,18 +1170,26 @@ impl ServerSharedState {
                     self.send_msg(player, CRACKED_NAME_RESERVED, COLOR_RED);
                     return true;
                 }
-                if args.len() != 2 {
-                    self.send_registration_prompt(player);
+                let [password, confirmation] = args.as_slice() else {
+                    match args.len() {
+                        0 => self.send_registration_prompt(player),
+                        1 => self.send_msg(player, "✖ Repeat your password to confirm it.", COLOR_RED),
+                        _ => self.send_msg(
+                            player,
+                            "✖ Enter only your password and its confirmation.",
+                            COLOR_RED,
+                        ),
+                    }
                     return true;
-                }
-                if args[0] != args[1] {
+                };
+                if password != confirmation {
                     self.send_msg(player, "✖ Passwords do not match!", COLOR_RED);
                     return true;
                 }
                 if !self.validate_password_localized(
                     player,
                     name,
-                    args[0],
+                    password,
                     cfg.min_password_len,
                     cfg.max_password_len,
                 ) {
@@ -1204,7 +1206,7 @@ impl ServerSharedState {
                     );
                     return true;
                 }
-                let Ok(hash) = hash_password(args[0]) else {
+                let Ok(hash) = hash_password(password) else {
                     self.send_msg(player, "✖ Internal authentication error.", COLOR_RED);
                     return true;
                 };
