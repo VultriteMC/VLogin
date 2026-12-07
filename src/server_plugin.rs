@@ -171,6 +171,7 @@ const ORIGINAL_AUTO_LOGIN: &str =
     "✔ This account is already registered as Original. You have been logged in automatically.";
 const ORIGINAL_IDENTITY_REQUIRED: &str =
     "✖ This account is already registered as Original. Reconnect with a verified login.";
+const BEDROCK_AUTH_REQUIRED: &str = "✖ Sign in to a verified Xbox account to join on Bedrock.";
 const CRACKED_NAME_RESERVED: &str =
     "✖ This name is already registered as Original on this server. Reconnect with another name to register as Cracked.";
 
@@ -191,6 +192,7 @@ const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     ORIGINAL_REGISTERED,
     ORIGINAL_AUTO_LOGIN,
     ORIGINAL_IDENTITY_REQUIRED,
+    BEDROCK_AUTH_REQUIRED,
     CRACKED_NAME_RESERVED,
     "Usage: /cracked",
     "✖ Only new accounts can choose an account type.",
@@ -400,6 +402,8 @@ static SEND_TITLE_COMPONENTS: OnceLock<SendTitleComponentsFn> = OnceLock::new();
 type SendActionBarFn =
     extern "C" fn(*const c_void, usize, *const u8, usize, *const u8, usize, u8);
 static SEND_ACTION_BAR: OnceLock<SendActionBarFn> = OnceLock::new();
+type GetBedrockAuthFn = extern "C" fn(*const c_void) -> u8;
+static GET_BEDROCK_AUTH: OnceLock<GetBedrockAuthFn> = OnceLock::new();
 type ConsoleCommandFn = extern "C" fn(*const u8, usize) -> u8;
 type RegisterConsoleCommandFn = extern "C" fn(
     *const c_void,
@@ -949,6 +953,20 @@ impl ServerSharedState {
                 message.len(),
                 COLOR_RED,
             );
+        }
+    }
+
+    fn handle_bedrock_join(&self, player: *const c_void, uuid: Uuid, bedrock_auth: u8) -> bool {
+        match bedrock_auth {
+            1 => {
+                self.pending.remove(&uuid);
+                true
+            }
+            2 => {
+                self.kick(player, BEDROCK_AUTH_REQUIRED);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1511,6 +1529,12 @@ extern "C" fn cb_join(
     let uuid_s = unsafe { read_str(uuid, uuid_len) };
     let ip_s = unsafe { read_str(ip, ip_len) };
     if let Ok(parsed_uuid) = Uuid::parse_str(uuid_s) {
+        if GET_BEDROCK_AUTH
+            .get()
+            .is_some_and(|get_auth| state.handle_bedrock_join(player, parsed_uuid, get_auth(player)))
+        {
+            return;
+        }
         state.handle_join(player, name_s, parsed_uuid, ip_s, online_mode != 0);
     }
 }
@@ -1591,6 +1615,11 @@ pub extern "C" fn server_plugin_init_title_api_v1(send_title: SendTitleComponent
 #[unsafe(no_mangle)]
 pub extern "C" fn server_plugin_init_action_bar_api_v1(send_action_bar: SendActionBarFn) {
     let _ = SEND_ACTION_BAR.set(send_action_bar);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn server_plugin_init_player_auth_api_v1(get_bedrock_auth: GetBedrockAuthFn) {
+    let _ = GET_BEDROCK_AUTH.set(get_bedrock_auth);
 }
 
 #[unsafe(no_mangle)]
@@ -1788,8 +1817,15 @@ mod tests {
         let cracked = Uuid::new_v4();
         let original = Uuid::new_v4();
         let ip = "127.0.0.1";
+        let bedrock = Uuid::new_v4();
+        assert!(state.handle_bedrock_join(null(), bedrock, 1));
+        assert!(!state.pending.contains_key(&bedrock));
+
+        assert!(!state.handle_bedrock_join(null(), cracked, 0));
         state.handle_join(null(), "CrackedPlayer", cracked, ip, false);
         assert!(state.pending.get(&cracked).unwrap().step == AuthStep::ChooseAccount);
+        assert!(state.handle_bedrock_join(null(), cracked, 2));
+        assert!(state.pending.contains_key(&cracked));
         state.handle_command(null(), "CrackedPlayer", cracked, ip, 0, "/original");
         assert!(state.get_account("crackedplayer").unwrap().is_none());
         assert!(state.pending.contains_key(&cracked));
