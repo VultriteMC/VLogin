@@ -6,105 +6,38 @@ on:
       - "v*"
   workflow_dispatch:
 
-permissions:
-  contents: write
-
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   build:
-    name: Build Release (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            asset_name: libvlogin-linux-x86_64.so
-            bin_name: libvlogin.so
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            asset_name: libvlogin-linux-aarch64.so
-            bin_name: libvlogin.so
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset_name: vlogin-windows-x86_64.dll
-            bin_name: vlogin.dll
-          - os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            asset_name: vlogin-windows-aarch64.dll
-            bin_name: vlogin.dll
-          - os: macos-15
-            target: aarch64-apple-darwin
-            asset_name: libvlogin-macos-aarch64.dylib
-            bin_name: libvlogin.dylib
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Restore Cargo release cache
-        id: cargo-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ matrix.target }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ matrix.target }}-cargo-release-
-
-      - name: Build vLogin release plugin
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Save Cargo release cache (always, even on failure)
-        if: always() && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ matrix.target }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}-${{ github.run_id }}
-
-      - name: Stage release asset
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Copy-Item -LiteralPath "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" -Destination "dist/${{ matrix.asset_name }}"
-
-      - name: Upload release artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.asset_name }}
-          path: dist/${{ matrix.asset_name }}
-          if-no-files-found: error
+    name: Build release packages
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      tag: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
 
   publish:
     name: Publish GitHub Release
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          path: dist
           merge-multiple: true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.ref_name }}
+          body: |
+            Extract the archive for the host's architecture and C runtime, then place the library in the plugins directory.
+            Linux hosts using glibc need the `-gnu` plugin. The `-musl` plugins require a dynamically linked musl host. Static musl executables cannot load them.
           generate_release_notes: true
-          files: artifacts/*
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
