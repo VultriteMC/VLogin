@@ -12,10 +12,10 @@ Universal single-binary authentication plugin for **Vultrite Server** and **Vult
 - **Argon2id + SQLite WAL**: Memory-hard password hashing with per-user CSPRNG salts and pluggable SQLite database backend.
 - **Original (Premium) & Cracked Support**:
   - Bedrock players verified by Xbox Live enter directly on Vultrite builds with the native player-auth extension. If the backend has `online_mode = false` for Java, set `bedrock_online_mode = true` under `[networking]` in `vultrite.toml` and keep `[networking.bedrock_authentication].enabled = true`.
-  - On their first join, Java players answer **Yes** or **No** to the Original account question in chat on Vultrite builds that provide the native chat extension. Older Vultrite builds use `/original` or `/cracked`. Original registration requires a standalone server that verifies the player's identity in online mode, with `auto_login_premium` enabled. Once registered as Original, reconnect to sign in. Cracked registration uses `/register` to set a password.
+  - On a standalone Vultrite server with Java online mode, encryption, and `auto_login_premium` enabled, a verified Java player with a new name is registered as Original and signed in on the first join. Connections without verified Java identity use `/register` to create an account with a password.
   - Existing accounts keep their registered account type. With ABI 11, a backend behind the proxy uses passwords and saved sessions. Update vLogin on both the proxy and the backend when deploying this version. A previously registered Premium account without a password needs an administrator to set one before it can log in through the proxy.
   - The first registration on this server determines the account type for a name. A Cracked player can register a name that exists on Mojang if it is free here. An Original client joining later under a name registered as Cracked uses the existing password login. Saved password sessions require the same UUID and IP.
-  - If a different identity joins with a name already registered as Original on this server, vLogin offers the account choices and asks for a different name when the player selects Cracked.
+  - If a different identity joins with a name reserved by an Original account without a password, the player must reconnect with the verified identity or use a different name.
   - `/premium <password>` lets cracked players who bought Minecraft with the same nickname migrate safely (verified against the official Mojang API + password check).
   - Session persistence, anti-hijack, anti-case-spoofing, IP registration limits, brute-force lockout, movement freeze, and chat/command lock until authenticated.
   - Vultrite builds with the native action-bar extension display the remaining authentication time above the hotbar.
@@ -31,12 +31,11 @@ Universal single-binary authentication plugin for **Vultrite Server** and **Vult
 
 | Command | Aliases | Permission | Description |
 | --- | --- | --- | --- |
-| `/original` | `/premium` | New players | Register with a verified Original account |
 | `/cracked` | — | New players | Start password registration |
 | `/register <pass> <pass>` | `/reg`, `/registrar` | New players | Register a Cracked account with a password |
 | `/login <pass>` | `/l`, `/logar`, `/entrar` | Everyone | Authenticate your session |
 | `/changepassword <old> <new>` | `/changepass`, `/cp`, `/mudarsenha`, `/trocarsenha` | Authenticated | Change your password |
-| `/premium <password>` | `/original` | Authenticated | Migrate a cracked account to Original (verified via Mojang API) |
+| `/premium <password>` | `/original` | Authenticated | Migrate a cracked account to Original after a Mojang profile lookup |
 | `/unregister <player>` | `/unreg`, `/desregistrar` | Admin (OP 4) | Remove a player's account |
 | `/vlogin <reload\|info\|unregister\|changepassword>` | — | Admin (OP 4) | Admin management commands |
 
