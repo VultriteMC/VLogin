@@ -1,7 +1,8 @@
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use vultrite_proxy::db::{Database, DbError, DbValue};
 
@@ -59,6 +60,23 @@ impl AccountRecord {
             && self.uuid == uuid
             && self.last_ip == ip
             && now.saturating_sub(self.last_login_unix) <= timeout_secs
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct OriginalReconnects(DashMap<(String, String), Instant>);
+
+impl OriginalReconnects {
+    pub(crate) fn request(&self, username_lower: String, ip: String) {
+        let now = Instant::now();
+        self.0.retain(|_, deadline| *deadline > now);
+        self.0.insert((username_lower, ip), now + Duration::from_secs(120));
+    }
+
+    pub(crate) fn take(&self, username_lower: String, ip: String) -> bool {
+        self.0
+            .remove(&(username_lower, ip))
+            .is_some_and(|(_, deadline)| deadline > Instant::now())
     }
 }
 

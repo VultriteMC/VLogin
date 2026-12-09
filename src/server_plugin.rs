@@ -5,8 +5,8 @@
 
 use crate::bridge::BridgeClient;
 use crate::common::{
-    ACCOUNTS_SCHEMA_SQL, AccountRecord, create_account, hash_password, now_unix, validate_password,
-    verify_password,
+    ACCOUNTS_SCHEMA_SQL, AccountRecord, OriginalReconnects, create_account, hash_password, now_unix,
+    validate_password, verify_password,
 };
 use crate::i18n::{I18nConfig, TranslationProviderKind, Translator};
 use dashmap::DashMap;
@@ -154,7 +154,6 @@ unsafe fn read_str<'a>(ptr: *const u8, len: usize) -> &'a str {
 }
 
 const WELCOME_TITLE: &str = "Welcome!";
-const CHOOSE_ACCOUNT_TITLE: &str = "Choose your account type";
 const ORIGINAL_QUESTION: &str = "Are you playing with an Original Minecraft account?";
 const ORIGINAL_CHOICES: &str = "Yes: {original} | No: {cracked}";
 const ORIGINAL_VERIFY_RECONNECT: &str =
@@ -162,7 +161,8 @@ const ORIGINAL_VERIFY_RECONNECT: &str =
 const AUTH_COUNTDOWN: &str = "You have {seconds} seconds to authenticate.";
 const AUTH_COUNTDOWN_LAST_SECOND: &str = "You have 1 second to authenticate.";
 const REGISTER_PROMPT: &str = "Please register using";
-const ORIGINAL_UNAVAILABLE: &str = "Original login is unavailable on this connection.";
+const ORIGINAL_UNAVAILABLE: &str =
+    "Original login is unavailable. Ask an administrator to check the vLogin startup log.";
 const ORIGINAL_REGISTERED: &str = "» This account is already registered as Original on this server.";
 const ORIGINAL_AUTO_LOGIN: &str = "✔ Signed in with your verified Original account.";
 const ORIGINAL_IDENTITY_REQUIRED: &str =
@@ -173,7 +173,6 @@ const CRACKED_NAME_RESERVED: &str =
 
 const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     WELCOME_TITLE,
-    CHOOSE_ACCOUNT_TITLE,
     ORIGINAL_QUESTION,
     ORIGINAL_CHOICES,
     ORIGINAL_VERIFY_RECONNECT,
@@ -260,6 +259,7 @@ pub struct ServerVLoginConfig {
     pub proxy_bridge_addr: String,
     /// Shared secret matching `bridge_secret` in the Proxy's `plugins/vLogin/config.toml`.
     pub proxy_bridge_secret: String,
+    /// Skip password login for migrated accounts after successful Mojang verification.
     pub auto_login_premium: bool,
     pub session_timeout_secs: u64,
     pub login_timeout_secs: u64,
@@ -340,6 +340,18 @@ fn proxy_enabled(networking: Option<&toml::Value>) -> bool {
     false
 }
 
+fn offers_java_account_choice(networking: Option<&toml::Value>, proxy_mode: bool) -> bool {
+    let enabled = |kind| {
+        networking
+            .and_then(|config| config.get("proxy"))
+            .and_then(|proxy| proxy.get(kind))
+            .and_then(|proxy| proxy.get("enabled"))
+            .and_then(toml::Value::as_bool)
+            == Some(true)
+    };
+    !proxy_mode || enabled("vultrite_proxy") || (enabled("velocity") && !enabled("vine"))
+}
+
 fn host_verifies_java_identity(
     networking: Option<&toml::Value>,
     proxy_mode: bool,
@@ -401,11 +413,12 @@ struct ServerSharedState {
     config: RwLock<ServerVLoginConfig>,
     proxy_mode: bool,
     host_verifies_identity: bool,
+    java_account_choice: bool,
     mixed_java_login: bool,
     store: AccountStore,
     i18n: Translator,
     pending: DashMap<Uuid, PendingAuth>,
-    original_reconnects: DashMap<(String, String), Instant>,
+    original_reconnects: OriginalReconnects,
 }
 
 static SERVER_STATE: OnceLock<Arc<ServerSharedState>> = OnceLock::new();
@@ -461,8 +474,7 @@ impl ServerSharedState {
         let proxy_mode = proxy_enabled(networking);
         let host_verifies_identity =
             host_verifies_java_identity(networking, proxy_mode, GET_BEDROCK_AUTH.get().is_some());
-        let mixed_java_login =
-            !proxy_mode && JAVA_LOGIN_API.get().is_some_and(|(supported, _)| *supported);
+        let java_account_choice = offers_java_account_choice(networking, proxy_mode);
         let store = if proxy_mode {
             let client = BridgeClient::new(
                 config.proxy_bridge_addr.clone(),
@@ -495,6 +507,8 @@ impl ServerSharedState {
             AccountStore::Local(db)
         };
 
+        let mixed_java_login =
+            java_account_choice && JAVA_LOGIN_API.get().is_some_and(|(supported, _)| *supported);
         let i18n = Translator::open(&config.i18n, data_dir)
             .map_err(|e| format!("Failed to open vLogin i18n translator: {e}"))?;
         if config.i18n.enabled && config.i18n.auto_translate {
@@ -516,11 +530,12 @@ impl ServerSharedState {
             config: RwLock::new(config),
             proxy_mode,
             host_verifies_identity,
+            java_account_choice,
             mixed_java_login,
             store,
             i18n,
             pending: DashMap::new(),
-            original_reconnects: DashMap::new(),
+            original_reconnects: OriginalReconnects::default(),
         }))
     }
 
@@ -871,19 +886,35 @@ impl ServerSharedState {
     }
 
     fn requires_java_auth(&self, name: &str, ip: &str) -> bool {
-        if !self.mixed_java_login || !self.cfg().auto_login_premium {
+        if !self.mixed_java_login {
             return false;
         }
         let name = name.to_ascii_lowercase();
-        match self.get_account(&name) {
-            Ok(Some(account)) => account.premium,
-            Ok(None) => self
-                .original_reconnects
-                .remove(&(name, ip.to_string()))
-                .is_some_and(|(_, deadline)| deadline > Instant::now()),
-            Err(err) => {
-                warn!("vLogin could not look up Java authentication mode: {err}");
-                false
+        let required = self.get_account(&name).and_then(|account| match account {
+            Some(account) => {
+                Ok(account.premium && (account.password_hash.is_none() || self.cfg().auto_login_premium))
+            }
+            None => match &self.store {
+                AccountStore::Local(_) => Ok(self.original_reconnects.take(name, ip.to_string())),
+                AccountStore::ProxyBridge(client) => {
+                    client.take_original_reconnect(name, ip.to_string())
+                }
+            },
+        });
+        required.unwrap_or_else(|err| {
+            warn!("vLogin could not look up Java authentication mode: {err}");
+            false
+        })
+    }
+
+    fn request_original_reconnect(&self, name: String, ip: &str) -> Result<(), String> {
+        match &self.store {
+            AccountStore::Local(_) => {
+                self.original_reconnects.request(name, ip.to_string());
+                Ok(())
+            }
+            AccountStore::ProxyBridge(client) => {
+                client.request_original_reconnect(name, ip.to_string())
             }
         }
     }
@@ -1013,9 +1044,8 @@ impl ServerSharedState {
         let cfg = self.cfg();
         let lower = name.to_ascii_lowercase();
         let now = now_unix();
-        let original_login_enabled = cfg.auto_login_premium && identity_verified;
         let account = self.get_account(&lower).and_then(|existing| {
-            if !original_login_enabled || existing.is_some() {
+            if !identity_verified || existing.is_some() {
                 return Ok(existing);
             }
             let original = AccountRecord {
@@ -1045,10 +1075,13 @@ impl ServerSharedState {
             }
         };
 
-        if original_login_enabled
+        if identity_verified
             && let Some(mut acc) = existing
                 .as_ref()
-                .filter(|a| a.premium && a.uuid == uuid)
+                .filter(|a| {
+                    a.premium && a.uuid == uuid
+                        && (a.password_hash.is_none() || cfg.auto_login_premium)
+                })
                 .cloned()
         {
             if acc.last_ip != ip_str || acc.last_login_unix != now {
@@ -1096,7 +1129,7 @@ impl ServerSharedState {
             AuthStep::Login
         } else if reserved_original.is_some() {
             AuthStep::ReservedOriginalName
-        } else if !identity_verified && !self.proxy_mode && cfg.auto_login_premium {
+        } else if !identity_verified && self.java_account_choice {
             AuthStep::ChooseAccount
         } else {
             AuthStep::RegisterCracked
@@ -1123,7 +1156,7 @@ impl ServerSharedState {
                 self.send_welcome_title(player, "Type: /login <password>", stay_ticks);
             }
             AuthStep::ChooseAccount => {
-                self.send_welcome_title(player, CHOOSE_ACCOUNT_TITLE, stay_ticks);
+                self.send_welcome_title(player, ORIGINAL_QUESTION, stay_ticks);
             }
             AuthStep::RegisterCracked => self.send_registration_title(player),
             AuthStep::ReservedOriginalName => {}
@@ -1251,7 +1284,7 @@ impl ServerSharedState {
                 }
                 let [password, confirmation] = args.as_slice() else {
                     match args.len() {
-                        0 => self.send_registration_prompt(player),
+                        0 => self.send_auth_prompt(player, step),
                         1 => self.send_msg(player, "✖ Repeat your password to confirm it.", COLOR_RED),
                         _ => self.send_msg(
                             player,
@@ -1411,17 +1444,18 @@ impl ServerSharedState {
             }
             Some("premium") => {
                 if let Some(step) = pending {
-                    if step == AuthStep::ChooseAccount && args.is_empty() && self.mixed_java_login {
-                        let now = Instant::now();
-                        self.original_reconnects.retain(|_, deadline| *deadline > now);
-                        self.original_reconnects
-                            .insert((lower, ip_str.to_string()), now + Duration::from_secs(120));
-                        self.kick(player, ORIGINAL_VERIFY_RECONNECT);
-                        return true;
-                    }
                     if matches!(step, AuthStep::ChooseAccount | AuthStep::RegisterCracked)
                         && args.is_empty()
                     {
+                        if self.mixed_java_login {
+                            match self.request_original_reconnect(lower, ip_str) {
+                                Ok(()) => {
+                                    self.kick(player, ORIGINAL_VERIFY_RECONNECT);
+                                    return true;
+                                }
+                                Err(err) => warn!("vLogin could not start Original registration: {err}"),
+                            }
+                        }
                         self.send_msg(player, ORIGINAL_UNAVAILABLE, COLOR_RED);
                     }
                     self.send_auth_prompt(player, step);
@@ -1749,6 +1783,19 @@ pub extern "C" fn server_plugin_init(host: ServerPluginHostApi) -> i32 {
     };
     let driver = state.store.label();
     let mode_label = if state.proxy_mode { "proxy-bridge" } else { "standalone" };
+    let java_auth = if !state.java_account_choice {
+        "unavailable for this forwarding mode"
+    } else if JAVA_LOGIN_API.get().is_none() {
+        "update the Vultrite server to enable Original login"
+    } else if !state.mixed_java_login {
+        "enable Java encryption in Vultrite"
+    } else if let AccountStore::ProxyBridge(client) = &state.store
+        && !client.supports_original_reconnect()
+    {
+        "check the account bridge and update vLogin on Vultrite Proxy"
+    } else {
+        "ready"
+    };
     let _ = SERVER_STATE.set(state);
 
     let register_cmd = |name: &str, desc: &str, aliases: &str, op_only: u8| {
@@ -1814,7 +1861,7 @@ pub extern "C" fn server_plugin_init(host: ServerPluginHostApi) -> i32 {
         },
     );
 
-    let ready = format!("Server mode ready ({mode_label}, store: {driver}, Argon2id + Auto-i18n).");
+    let ready = format!("Server mode ready ({mode_label}, store: {driver}, Java account verification: {java_auth}).");
     (host.log_message)(host.ctx, 0, ready.as_ptr(), ready.len());
     info!(
         db_driver = driver,
@@ -1831,9 +1878,9 @@ pub extern "C" fn server_plugin_unload() {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCOUNTS_SCHEMA_SQL, AccountStore, AuthStep, I18nConfig, ServerPluginCallbacks,
-        ServerPluginHostApi, ServerSharedState, ServerVLoginConfig, Translator, WELCOME_TITLE,
-        host_verifies_java_identity,
+        ACCOUNTS_SCHEMA_SQL, AccountStore, AuthStep, I18nConfig, OriginalReconnects,
+        ServerPluginCallbacks, ServerPluginHostApi, ServerSharedState, ServerVLoginConfig,
+        Translator, WELCOME_TITLE, host_verifies_java_identity, offers_java_account_choice,
     };
     use dashmap::DashMap;
     use std::ffi::c_void;
@@ -1900,6 +1947,19 @@ enabled = false
     }
 
     #[test]
+    fn java_account_choice_is_available_with_vultrite_proxy_forwarding() {
+        for mode in ["vultrite_proxy", "velocity"] {
+            let config: toml::Value = toml::from_str(
+                &format!("[proxy.{mode}]\nenabled = true"),
+            )
+            .unwrap();
+            assert!(offers_java_account_choice(Some(&config), true));
+        }
+        let config: toml::Value = toml::from_str("[proxy.bungeecord]\nenabled = true").unwrap();
+        assert!(!offers_java_account_choice(Some(&config), true));
+    }
+
+    #[test]
     fn verified_java_joins_create_original_accounts_and_preserve_password_accounts() {
         let data_dir = std::env::temp_dir().join(format!("vlogin-account-choice-{}", Uuid::new_v4()));
         fs::create_dir(&data_dir).unwrap();
@@ -1914,11 +1974,12 @@ enabled = false
             data_dir: data_dir.clone(),
             proxy_mode: false,
             host_verifies_identity: true,
+            java_account_choice: true,
             mixed_java_login: true,
             store: AccountStore::Local(db),
             i18n,
             pending: DashMap::new(),
-            original_reconnects: DashMap::new(),
+            original_reconnects: OriginalReconnects::default(),
         });
 
         let cracked = Uuid::new_v4();
@@ -1982,10 +2043,14 @@ enabled = false
         assert!(state.requires_java_auth("MixedPlayer", "127.0.0.2"));
 
         state.config.write().unwrap().auto_login_premium = false;
-        let password_only = Uuid::new_v4();
-        state.handle_join(null(), "PasswordOnly", password_only, ip, true);
-        assert!(state.pending.get(&password_only).unwrap().step == AuthStep::RegisterCracked);
-        assert!(state.get_account("passwordonly").unwrap().is_none());
+        let another_offline = Uuid::new_v4();
+        state.handle_join(null(), "AnotherOffline", another_offline, ip, false);
+        assert!(state.pending.get(&another_offline).unwrap().step == AuthStep::ChooseAccount);
+        let another_verified = Uuid::new_v4();
+        state.handle_join(null(), "AnotherVerified", another_verified, ip, true);
+        assert!(!state.pending.contains_key(&another_verified));
+        assert!(state.get_account("anotherverified").unwrap().unwrap().premium);
+        assert!(state.requires_java_auth("AnotherVerified", ip));
         state.config.write().unwrap().auto_login_premium = true;
 
         let other_identity = Uuid::new_v4();

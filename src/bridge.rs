@@ -24,6 +24,9 @@ pub enum BridgeOp {
     UpsertAccount { account: WireAccount },
     DeleteAccount { username_lower: String },
     CountOfflineForIp { ip: String },
+    CheckOriginalReconnect,
+    RequestOriginalReconnect { username_lower: String, ip: String },
+    TakeOriginalReconnect { username_lower: String, ip: String },
     Stats,
 }
 
@@ -76,6 +79,7 @@ pub enum BridgeResponse {
     Ok,
     Deleted { deleted: bool },
     Count { count: usize },
+    OriginalReconnect { pending: bool },
     Stats { total: usize, premium: usize, offline: usize },
     Error { message: String },
 }
@@ -228,6 +232,34 @@ impl BridgeClient {
         match self.call(BridgeOp::CountOfflineForIp { ip: ip.to_string() }) {
             Ok(BridgeResponse::Count { count }) => count,
             _ => 0,
+        }
+    }
+
+    pub fn supports_original_reconnect(&self) -> bool {
+        matches!(self.call(BridgeOp::CheckOriginalReconnect), Ok(BridgeResponse::Ok))
+    }
+
+    pub fn request_original_reconnect(
+        &self,
+        username_lower: String,
+        ip: String,
+    ) -> Result<(), String> {
+        match self.call(BridgeOp::RequestOriginalReconnect { username_lower, ip })? {
+            BridgeResponse::Ok => Ok(()),
+            BridgeResponse::Error { message } => Err(message),
+            _ => Err("Unexpected response from vLogin Proxy bridge".to_string()),
+        }
+    }
+
+    pub fn take_original_reconnect(
+        &self,
+        username_lower: String,
+        ip: String,
+    ) -> Result<bool, String> {
+        match self.call(BridgeOp::TakeOriginalReconnect { username_lower, ip })? {
+            BridgeResponse::OriginalReconnect { pending } => Ok(pending),
+            BridgeResponse::Error { message } => Err(message),
+            _ => Err("Unexpected response from vLogin Proxy bridge".to_string()),
         }
     }
 }

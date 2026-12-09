@@ -9,8 +9,8 @@
 
 use crate::bridge::{BridgeOp, BridgeResponse, WireAccount, spawn_bridge_server};
 use crate::common::{
-    ACCOUNTS_SCHEMA_SQL, AccountRecord, AuthDecision, create_account, hash_password,
-    is_valid_nickname, now_unix,
+    ACCOUNTS_SCHEMA_SQL, AccountRecord, AuthDecision, OriginalReconnects, create_account,
+    hash_password, is_valid_nickname, now_unix,
 };
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -261,6 +261,7 @@ struct ProxySharedState {
     db: Database,
     lockouts: DashMap<IpAddr, (u32, u64)>,
     pending_decisions: DashMap<String, AuthDecision>,
+    original_reconnects: OriginalReconnects,
 }
 
 impl ProxySharedState {
@@ -295,6 +296,7 @@ impl ProxySharedState {
             db,
             lockouts: DashMap::new(),
             pending_decisions: DashMap::new(),
+            original_reconnects: OriginalReconnects::default(),
         }))
     }
 
@@ -432,6 +434,16 @@ impl ProxySharedState {
     fn handle_bridge_op(&self, op: BridgeOp) -> BridgeResponse {
         match op {
             BridgeOp::Ping => BridgeResponse::Pong,
+            BridgeOp::CheckOriginalReconnect => BridgeResponse::Ok,
+            BridgeOp::RequestOriginalReconnect { username_lower, ip } => {
+                self.original_reconnects.request(username_lower, ip);
+                BridgeResponse::Ok
+            }
+            BridgeOp::TakeOriginalReconnect { username_lower, ip } => {
+                BridgeResponse::OriginalReconnect {
+                    pending: self.original_reconnects.take(username_lower, ip),
+                }
+            }
             BridgeOp::GetAccount { username_lower } => match self.get_account(&username_lower) {
                 Ok(account) => BridgeResponse::Account {
                     account: account.as_ref().map(WireAccount::from),
@@ -619,6 +631,7 @@ impl ProxySharedState {
             decision.as_str().to_string(),
             None,
         ));
+        ev.forwarding_properties.push(("vlogin_backend_auth".to_string(), "1".to_string(), None));
     }
 }
 
