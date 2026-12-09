@@ -154,6 +154,11 @@ unsafe fn read_str<'a>(ptr: *const u8, len: usize) -> &'a str {
 }
 
 const WELCOME_TITLE: &str = "Welcome!";
+const CHOOSE_ACCOUNT_TITLE: &str = "Choose your account type";
+const ORIGINAL_QUESTION: &str = "Are you playing with an Original Minecraft account?";
+const ORIGINAL_CHOICES: &str = "Yes: {original} | No: {cracked}";
+const ORIGINAL_VERIFY_RECONNECT: &str =
+    "Reconnect now using your Original Minecraft account to verify it.";
 const AUTH_COUNTDOWN: &str = "You have {seconds} seconds to authenticate.";
 const AUTH_COUNTDOWN_LAST_SECOND: &str = "You have 1 second to authenticate.";
 const REGISTER_PROMPT: &str = "Please register using";
@@ -168,6 +173,12 @@ const CRACKED_NAME_RESERVED: &str =
 
 const VLOGIN_PRELOAD_MESSAGES: &[&str] = &[
     WELCOME_TITLE,
+    CHOOSE_ACCOUNT_TITLE,
+    ORIGINAL_QUESTION,
+    ORIGINAL_CHOICES,
+    ORIGINAL_VERIFY_RECONNECT,
+    "Yes",
+    "No",
     AUTH_COUNTDOWN,
     AUTH_COUNTDOWN_LAST_SECOND,
     REGISTER_PROMPT,
@@ -372,6 +383,7 @@ fn verify_mojang_original_account(username: &str) -> Result<Uuid, &'static str> 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AuthStep {
+    ChooseAccount,
     ReservedOriginalName,
     RegisterCracked,
     Login,
@@ -389,9 +401,11 @@ struct ServerSharedState {
     config: RwLock<ServerVLoginConfig>,
     proxy_mode: bool,
     host_verifies_identity: bool,
+    mixed_java_login: bool,
     store: AccountStore,
     i18n: Translator,
     pending: DashMap<Uuid, PendingAuth>,
+    original_reconnects: DashMap<(String, String), Instant>,
 }
 
 static SERVER_STATE: OnceLock<Arc<ServerSharedState>> = OnceLock::new();
@@ -405,6 +419,8 @@ type SendActionBarFn =
 static SEND_ACTION_BAR: OnceLock<SendActionBarFn> = OnceLock::new();
 type GetBedrockAuthFn = extern "C" fn(*const c_void) -> u8;
 static GET_BEDROCK_AUTH: OnceLock<GetBedrockAuthFn> = OnceLock::new();
+type GetJavaAuthFn = extern "C" fn(*const c_void) -> u8;
+static JAVA_LOGIN_API: OnceLock<(bool, GetJavaAuthFn)> = OnceLock::new();
 type ConsoleCommandFn = extern "C" fn(*const u8, usize) -> u8;
 type RegisterConsoleCommandFn = extern "C" fn(
     *const c_void,
@@ -445,6 +461,8 @@ impl ServerSharedState {
         let proxy_mode = proxy_enabled(networking);
         let host_verifies_identity =
             host_verifies_java_identity(networking, proxy_mode, GET_BEDROCK_AUTH.get().is_some());
+        let mixed_java_login =
+            !proxy_mode && JAVA_LOGIN_API.get().is_some_and(|(supported, _)| *supported);
         let store = if proxy_mode {
             let client = BridgeClient::new(
                 config.proxy_bridge_addr.clone(),
@@ -498,9 +516,11 @@ impl ServerSharedState {
             config: RwLock::new(config),
             proxy_mode,
             host_verifies_identity,
+            mixed_java_login,
             store,
             i18n,
             pending: DashMap::new(),
+            original_reconnects: DashMap::new(),
         }))
     }
 
@@ -802,6 +822,7 @@ impl ServerSharedState {
 
     fn send_auth_prompt(&self, player: *const c_void, step: AuthStep) {
         match step {
+            AuthStep::ChooseAccount => self.send_account_choices(player),
             AuthStep::ReservedOriginalName => {
                 self.send_msg(player, ORIGINAL_IDENTITY_REQUIRED, COLOR_RED);
             }
@@ -811,6 +832,59 @@ impl ServerSharedState {
                 "» Please log in using: /login <your password>",
                 COLOR_YELLOW,
             ),
+        }
+    }
+
+    fn send_account_choices(&self, player: *const c_void) {
+        if let Some(send_component) = SEND_JAVA_CHAT_COMPONENT.get() {
+            let locale = self.player_locale(player);
+            let locale = locale.as_deref();
+            let choice = |label, mark, command, color| {
+                serde_json::json!({
+                    "text": format!("[{mark} {}]", self.i18n.tr_text(locale, label)),
+                    "color": color,
+                    "bold": true,
+                    "click_event": { "action": "run_command", "command": command }
+                })
+            };
+            let component = serde_json::json!({
+                "text": format!("{}\n", self.i18n.tr_text(locale, ORIGINAL_QUESTION)),
+                "color": "gold",
+                "extra": [
+                    choice("Yes", "✔", "/original", "green"),
+                    { "text": "    " },
+                    choice("No", "✖", "/cracked", "red")
+                ]
+            })
+            .to_string();
+            if send_component(player, component.as_ptr(), component.len()) != 0 {
+                return;
+            }
+        }
+        self.send_msg(player, ORIGINAL_QUESTION, COLOR_YELLOW);
+        self.send_msg_args(
+            player,
+            ORIGINAL_CHOICES,
+            &[("original", "/original"), ("cracked", "/cracked")],
+            COLOR_YELLOW,
+        );
+    }
+
+    fn requires_java_auth(&self, name: &str, ip: &str) -> bool {
+        if !self.mixed_java_login || !self.cfg().auto_login_premium {
+            return false;
+        }
+        let name = name.to_ascii_lowercase();
+        match self.get_account(&name) {
+            Ok(Some(account)) => account.premium,
+            Ok(None) => self
+                .original_reconnects
+                .remove(&(name, ip.to_string()))
+                .is_some_and(|(_, deadline)| deadline > Instant::now()),
+            Err(err) => {
+                warn!("vLogin could not look up Java authentication mode: {err}");
+                false
+            }
         }
     }
 
@@ -934,12 +1008,11 @@ impl ServerSharedState {
         name: &str,
         uuid: Uuid,
         ip_str: &str,
-        online_mode: bool,
+        identity_verified: bool,
     ) {
         let cfg = self.cfg();
         let lower = name.to_ascii_lowercase();
         let now = now_unix();
-        let identity_verified = self.host_verifies_identity && online_mode;
         let original_login_enabled = cfg.auto_login_premium && identity_verified;
         let account = self.get_account(&lower).and_then(|existing| {
             if !original_login_enabled || existing.is_some() {
@@ -1023,6 +1096,8 @@ impl ServerSharedState {
             AuthStep::Login
         } else if reserved_original.is_some() {
             AuthStep::ReservedOriginalName
+        } else if !identity_verified && !self.proxy_mode && cfg.auto_login_premium {
+            AuthStep::ChooseAccount
         } else {
             AuthStep::RegisterCracked
         };
@@ -1046,6 +1121,9 @@ impl ServerSharedState {
         match step {
             AuthStep::Login => {
                 self.send_welcome_title(player, "Type: /login <password>", stay_ticks);
+            }
+            AuthStep::ChooseAccount => {
+                self.send_welcome_title(player, CHOOSE_ACCOUNT_TITLE, stay_ticks);
             }
             AuthStep::RegisterCracked => self.send_registration_title(player),
             AuthStep::ReservedOriginalName => {}
@@ -1146,7 +1224,11 @@ impl ServerSharedState {
                     self.send_msg(player, CRACKED_NAME_RESERVED, COLOR_RED);
                     return true;
                 }
-                if pending == Some(AuthStep::RegisterCracked) {
+                if let Some(mut auth) = self.pending.get_mut(&uuid)
+                    && matches!(auth.step, AuthStep::ChooseAccount | AuthStep::RegisterCracked)
+                {
+                    auth.step = AuthStep::RegisterCracked;
+                    drop(auth);
                     self.send_registration_title(player);
                     self.send_registration_prompt(player);
                 } else {
@@ -1329,7 +1411,17 @@ impl ServerSharedState {
             }
             Some("premium") => {
                 if let Some(step) = pending {
-                    if step == AuthStep::RegisterCracked && args.is_empty() {
+                    if step == AuthStep::ChooseAccount && args.is_empty() && self.mixed_java_login {
+                        let now = Instant::now();
+                        self.original_reconnects.retain(|_, deadline| *deadline > now);
+                        self.original_reconnects
+                            .insert((lower, ip_str.to_string()), now + Duration::from_secs(120));
+                        self.kick(player, ORIGINAL_VERIFY_RECONNECT);
+                        return true;
+                    }
+                    if matches!(step, AuthStep::ChooseAccount | AuthStep::RegisterCracked)
+                        && args.is_empty()
+                    {
                         self.send_msg(player, ORIGINAL_UNAVAILABLE, COLOR_RED);
                     }
                     self.send_auth_prompt(player, step);
@@ -1500,7 +1592,11 @@ extern "C" fn cb_join(
         {
             return;
         }
-        state.handle_join(player, name_s, parsed_uuid, ip_s, online_mode != 0);
+        let verified = JAVA_LOGIN_API.get().map_or_else(
+            || state.host_verifies_identity && online_mode != 0,
+            |(_, get_verified)| get_verified(player) != 0,
+        );
+        state.handle_join(player, name_s, parsed_uuid, ip_s, verified);
     }
 }
 
@@ -1588,6 +1684,29 @@ pub extern "C" fn server_plugin_init_player_auth_api_v1(get_bedrock_auth: GetBed
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn server_plugin_init_java_login_api_v1(
+    encryption_enabled: u8,
+    get_verified: GetJavaAuthFn,
+) {
+    let _ = JAVA_LOGIN_API.set((encryption_enabled != 0, get_verified));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn server_plugin_require_java_auth_v1(
+    name: *const u8,
+    name_len: usize,
+    ip: *const u8,
+    ip_len: usize,
+) -> u8 {
+    let Some(state) = SERVER_STATE.get() else {
+        return 0;
+    };
+    let name = unsafe { read_str(name, name_len) };
+    let ip = unsafe { read_str(ip, ip_len) };
+    u8::from(state.requires_java_auth(name, ip))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn server_plugin_init_console_api_v1(register_command: RegisterConsoleCommandFn) {
     let _ = REGISTER_CONSOLE_COMMAND.set(register_command);
 }
@@ -1672,7 +1791,7 @@ pub extern "C" fn server_plugin_init(host: ServerPluginHostApi) -> i32 {
     }
     register_cmd(
         "premium",
-        "Migrate a password account to Original",
+        "Choose Original registration or migrate a password account",
         "original",
         0,
     );
@@ -1795,9 +1914,11 @@ enabled = false
             data_dir: data_dir.clone(),
             proxy_mode: false,
             host_verifies_identity: true,
+            mixed_java_login: true,
             store: AccountStore::Local(db),
             i18n,
             pending: DashMap::new(),
+            original_reconnects: DashMap::new(),
         });
 
         let cracked = Uuid::new_v4();
@@ -1809,15 +1930,12 @@ enabled = false
 
         assert!(!state.handle_bedrock_join(null(), cracked, 0));
         state.handle_join(null(), "CrackedPlayer", cracked, ip, false);
-        assert!(state.pending.get(&cracked).unwrap().step == AuthStep::RegisterCracked);
+        assert!(state.pending.get(&cracked).unwrap().step == AuthStep::ChooseAccount);
         assert!(state.handle_bedrock_join(null(), cracked, 2));
         assert!(state.pending.contains_key(&cracked));
-        state.handle_command(null(), "CrackedPlayer", cracked, ip, 0, "/original");
-        assert!(state.get_account("crackedplayer").unwrap().is_none());
-        assert!(state.pending.contains_key(&cracked));
-
         state.handle_command(null(), "CrackedPlayer", cracked, ip, 0, "/cracked");
         assert!(state.pending.get(&cracked).unwrap().step == AuthStep::RegisterCracked);
+        assert!(!state.requires_java_auth("CrackedPlayer", ip));
         state.handle_command(
             null(),
             "CrackedPlayer",
@@ -1846,6 +1964,22 @@ enabled = false
         assert!(!state.pending.contains_key(&original));
         state.handle_join(null(), "OriginalPlayer", original, ip, true);
         assert!(!state.pending.contains_key(&original));
+        assert!(state.requires_java_auth("OriginalPlayer", "127.0.0.2"));
+
+        let unverified = Uuid::new_v4();
+        assert!(!state.requires_java_auth("MixedPlayer", ip));
+        state.handle_join(null(), "MixedPlayer", unverified, ip, false);
+        assert!(state.pending.get(&unverified).unwrap().step == AuthStep::ChooseAccount);
+        state.handle_command(null(), "MixedPlayer", unverified, ip, 0, "/original");
+        assert!(state.get_account("mixedplayer").unwrap().is_none());
+        assert!(!state.requires_java_auth("MixedPlayer", "127.0.0.2"));
+        assert!(state.requires_java_auth("mixedplayer", ip));
+        assert!(!state.requires_java_auth("MixedPlayer", ip));
+        state.pending.remove(&unverified);
+        let verified = Uuid::new_v4();
+        state.handle_join(null(), "MixedPlayer", verified, ip, true);
+        assert_eq!(state.get_account("mixedplayer").unwrap().unwrap().uuid, verified);
+        assert!(state.requires_java_auth("MixedPlayer", "127.0.0.2"));
 
         state.config.write().unwrap().auto_login_premium = false;
         let password_only = Uuid::new_v4();
@@ -1881,7 +2015,7 @@ enabled = false
         assert!(state.delete_account("originalplayer").unwrap());
         assert!(!state.delete_account("originalplayer").unwrap());
         state.handle_join(null(), "OriginalPlayer", original, ip, false);
-        assert!(state.pending.get(&original).unwrap().step == AuthStep::RegisterCracked);
+        assert!(state.pending.get(&original).unwrap().step == AuthStep::ChooseAccount);
 
         drop(state);
         fs::remove_file(data_dir.join("accounts.db")).unwrap();

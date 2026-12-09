@@ -11,8 +11,9 @@ Universal single-binary authentication plugin for **Vultrite Server** and **Vult
   - **Proxy Mode** (behind Vultrite Proxy): centralizes `accounts.db` on the Proxy via an authenticated local TCP JSON bridge (`127.0.0.1:25578`) and enforces that `vLogin` is also installed on the Proxy.
 - **Argon2id + SQLite WAL**: Memory-hard password hashing with per-user CSPRNG salts and pluggable SQLite database backend.
 - **Original (Premium) & Cracked Support**:
-  - Bedrock players verified by Xbox Live enter directly on Vultrite builds with the native player-auth extension. If the backend has `online_mode = false` for Java, set `bedrock_online_mode = true` under `[networking]` in `vultrite.toml` and keep `[networking.bedrock_authentication].enabled = true`.
-  - On a standalone Vultrite server with Java online mode, encryption, and `auto_login_premium` enabled, a verified Java player with a new name is registered as Original and signed in on the first join. Connections without verified Java identity use `/register` to create an account with a password.
+  - Bedrock players verified by Xbox Live enter directly on current Vultrite builds.
+  - With Java `online_mode = false` on standalone Vultrite, vLogin asks new players if they use an Original account. **Yes** requests a Mojang session check on the next connection. Reconnect within two minutes to complete registration. **No** starts password registration with `/register`. Update both Vultrite and vLogin, keep Java `encryption = true`, and leave vLogin's `auto_login_premium = true` to enable Original registration.
+  - With Java `online_mode = true` and `auto_login_premium = true`, verified Java players with new names are registered as Original and enter directly.
   - Existing accounts keep their registered account type. With ABI 11, a backend behind the proxy uses passwords and saved sessions. Update vLogin on both the proxy and the backend when deploying this version. A previously registered Premium account without a password needs an administrator to set one before it can log in through the proxy.
   - The first registration on this server determines the account type for a name. A Cracked player can register a name that exists on Mojang if it is free here. An Original client joining later under a name registered as Cracked uses the existing password login. Saved password sessions require the same UUID and IP.
   - If a different identity joins with a name reserved by an Original account without a password, the player must reconnect with the verified identity or use a different name.
@@ -32,6 +33,7 @@ Universal single-binary authentication plugin for **Vultrite Server** and **Vult
 | Command | Aliases | Permission | Description |
 | --- | --- | --- | --- |
 | `/cracked` | — | New players | Start password registration |
+| `/original` | `/premium` | New Java players in offline mode | Verify the Minecraft session on reconnect and register as Original |
 | `/register <pass> <pass>` | `/reg`, `/registrar` | New players | Register a Cracked account with a password |
 | `/login <pass>` | `/l`, `/logar`, `/entrar` | Everyone | Authenticate your session |
 | `/changepassword <old> <new>` | `/changepass`, `/cp`, `/mudarsenha`, `/trocarsenha` | Authenticated | Change your password |
